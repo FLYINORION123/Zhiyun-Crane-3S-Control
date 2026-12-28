@@ -17,11 +17,13 @@ For general bugs, include the steps to reproduce the problem, the expected behav
 
 The owner tested the controller on one CRANE 3S running firmware **v1.83** before packaging.
 
-- Bluetooth selection, operating mode and firmware readings worked. Estimated pan, tilt and roll appeared to agree with measured angles. No numerical error range was recorded.
+- Bluetooth selection, operating mode and firmware readings worked. Initial angle checks recorded no numerical error range. A later report described a 45–50° tilt reading with the camera facing straight up from level.
 - Nudges and joystick movement worked at multiple speeds. Esc stopped motion. The owner observed no unintended movement or drift.
 - The app made no automatic reconnection attempt. Motion remained disabled after a manual rescan and reconnection.
 
-**Open checks.** The packaged app still needs a [first hardware check](docs/CONTROLS.md#first-hardware-check). Behavior during an unexpected Bluetooth dropout while moving is unverified. Once disconnected, software cannot send a stop command.
+The owner also tested the changes for version 1.1.0 on a physical CRANE 3S and reported that the revised angle readings, local zero, rotation totals and sampling during motion appeared to work as expected. This was a functional check. No independent measurements of angle accuracy, turn counts or response times are available.
+
+**Open checks.** Automated tests use simulated Bluetooth devices. The final packaged EXE has not been tested on hardware. Follow the [first hardware check](docs/CONTROLS.md#first-hardware-check) before use. Behavior during an unexpected Bluetooth dropout while moving is unverified. Once disconnected, software cannot send a stop command.
 
 ## Release checks
 

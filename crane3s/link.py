@@ -1,20 +1,45 @@
-"""One BLE connection, one outstanding read or motion, and no automatic movement."""
+"""One BLE connection, one outstanding query and no automatic movement."""
 
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from itertools import cycle
 from time import monotonic
 
 import bleak
 
 from .discovery import Candidate, LinkError, validate
 from .motion import INPUT_TIMEOUT, PERIOD, Hold
-from .protocol import Decoder, Encoder, Register, angle, commanded, nudge_vector, number
+from .protocol import (
+    Decoder,
+    Encoder,
+    Register,
+    angle_change,
+    angle_counts,
+    commanded,
+    nudge_vector,
+    number,
+    wrap_counts,
+)
 
 CONNECT_TIMEOUT = 12
 READ_TIMEOUT = 0.8
 WRITE_TIMEOUT = 0.12
 HEARTBEAT_TIMEOUT = 2.0
+AXES = (Register.PAN, Register.TILT, Register.ROLL)
+POLL_MIN_SLACK = 0.005
+POLL_REPLY_TIMEOUT = 4 * PERIOD
+
+
+@dataclass(frozen=True)
+class _Query:
+    header: bytes
+    reply: asyncio.Future
+    expires: float | None
+
+    @property
+    def active(self):
+        return not self.reply.done() and (self.expires is None or monotonic() < self.expires)
 
 
 @dataclass(frozen=True)
@@ -23,15 +48,58 @@ class Status:
     tilt: float
     roll: float
     mode: int
+    total_counts: tuple[int, int, int] | None = None
 
     @property
     def mode_name(self):
         return {0: "PF", 1: "L"}.get(self.mode, "Other")
 
+    def angles(self, zero=None):
+        """Return pan, tilt and roll in degrees, optionally relative to another reading."""
+        if zero is None:
+            return self.pan, self.tilt, self.roll
+        return (
+            angle_change(self.pan, zero.pan),
+            angle_change(self.tilt, zero.tilt),
+            angle_change(self.roll, zero.roll),
+        )
+
+    def totals(self, zero=None):
+        """Net degrees including observed revolutions, using the same zero as angles."""
+        if self.total_counts is None or (zero is not None and zero.total_counts is None):
+            return self.angles(zero)
+        origin = zero.total_counts if zero is not None else (0, 0, 0)
+        return tuple((a - b) / 100 for a, b in zip(self.total_counts, origin, strict=True))
+
     def change(self, previous):
-        return tuple(
-            (a - b + 180) % 360 - 180
-            for a, b in ((self.pan, previous.pan), (self.tilt, previous.tilt))
+        return self.totals(previous)[:2]
+
+
+class AngleTracker:
+    """Unwrap each axis on the BLE thread, including samples the UI never renders."""
+
+    def __init__(self):
+        self._positions = {}
+        self._counts = {}
+
+    @property
+    def ready(self):
+        return len(self._positions) == len(AXES)
+
+    def record(self, axis, raw):
+        value = angle_counts(raw)
+        if axis in self._positions:
+            self._counts[axis] += wrap_counts(value - self._positions[axis])
+        else:
+            # At connection only the current signed angle is known.
+            self._counts[axis] = value
+        self._positions[axis] = value
+
+    def snapshot(self, mode):
+        return Status(
+            *(self._positions[axis] / 100 for axis in AXES),
+            mode,
+            tuple(self._counts[axis] for axis in AXES),
         )
 
 
@@ -92,6 +160,8 @@ class Crane:
         self.client, self.write = client, write
         self.disarm = disarm
         self.encoder, self.decoder = Encoder(), Decoder()
+        self.angles = AngleTracker()
+        self._poll_axes = cycle(AXES)
         self.pending = None
         self.busy = asyncio.Lock()
         self.ready = asyncio.Event()
@@ -109,9 +179,13 @@ class Crane:
                     if self.disarm:
                         self.disarm()
             elif len(body) == 8 and self.pending:
-                expected, reply = self.pending
-                if not reply.done() and body[:6] == expected:
-                    reply.set_result(int.from_bytes(body[6:], "little"))
+                query = self.pending
+                if body[:6] == query.header and query.active:
+                    register = Register(body[4])
+                    raw = int.from_bytes(body[6:], "little")
+                    if register in AXES:
+                        self.angles.record(register, raw)
+                    query.reply.set_result(raw)
 
     def check_link(self):
         if not self.client.is_connected:
@@ -122,12 +196,17 @@ class Crane:
     async def _write(self, frame):
         await self.client.write_gatt_char(self.write, frame, response=False)
 
-    async def _read(self, register):
+    def _begin_read(self, register, *, expires=None):
         if not self.client.is_connected:
             raise LinkError("Gimbal disconnected. Please rescan.")
         frame = self.encoder.read(register)
         reply = asyncio.get_running_loop().create_future()
-        self.pending = (bytes((0x18, 0x12, frame[6], 0x10, register, 0)), reply)
+        header = bytes((0x18, 0x12, frame[6], 0x10, register, 0))
+        self.pending = _Query(header, reply, expires)
+        return frame, reply
+
+    async def _read(self, register):
+        frame, reply = self._begin_read(register)
         try:
             async with asyncio.timeout(READ_TIMEOUT):
                 await self._write(frame)
@@ -136,6 +215,21 @@ class Crane:
             raise LinkError(f"Missing {register.name.lower()} reply. Check the gimbal.") from None
         finally:
             self.pending = None
+
+    async def _poll_angle(self, wake):
+        """Use slack after a complete joystick tick. Never wait for the angle reply."""
+        now = monotonic()
+        if wake - now < POLL_MIN_SLACK:
+            return
+        if self.pending is not None:
+            if self.pending.active:
+                return
+            self.pending.reply.cancel()
+        self.check_link()
+        frame, _ = self._begin_read(next(self._poll_axes), expires=now + POLL_REPLY_TIMEOUT)
+        # Use the remaining budget, not a second full period, before attempting neutral.
+        async with asyncio.timeout(wake - monotonic()):
+            await self._write(frame)
 
     @asynccontextmanager
     async def _exclusive(self):
@@ -147,13 +241,15 @@ class Crane:
     async def status(self, interrupted=_never):
         async with self._exclusive():
             self.check_link()
-            values = []
-            for register in (Register.PAN, Register.TILT, Register.ROLL, Register.MODE):
-                values.append(await self._read(register))
+            for register in AXES:
+                await self._read(register)
                 if interrupted():
                     return None
+            mode = await self._read(Register.MODE)
+            if interrupted():
+                return None
             self.check_link()
-            return Status(*(angle(v) for v in values[:3]), values[3])
+            return self.angles.snapshot(mode)
 
     async def jog(self, direction, percent, milliseconds, *, requested=None, stopped=_never):
         vector = nudge_vector(direction, percent)
@@ -232,12 +328,23 @@ class Crane:
                     if hold is not None and report:
                         report(tick, position, commanded(frames[2]), commanded(frames[0]))
                     tick += 1
+                    if released():
+                        return False
                     # Count transmission time in each period. Never catch up with a burst.
                     wake = start + PERIOD
                     if deadline is not None:
                         wake = min(wake, deadline)
+                    # Only sample after a baseline status. Rotate axes every other tick.
+                    due = tick % 2 == 0 and (deadline is None or wake < deadline)
+                    if due and self.angles.ready:
+                        await self._poll_angle(wake)
+                        if released():
+                            return False
                     await asyncio.sleep(max(0, wake - monotonic()))
             finally:
+                if self.pending is not None:
+                    self.pending.reply.cancel()
+                    self.pending = None
                 if attempted:
                     await _finish(self._neutral())
 

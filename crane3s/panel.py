@@ -71,6 +71,7 @@ class Panel(QWidget):
         self.setStyleSheet(Path(__file__).with_name("style.qss").read_text(encoding="utf-8"))
         self.resize(1010, 672)
         self.worker = self.picker = self.request = self.log = None
+        self.reading = self.zero_reference = None
         self.output = output if output is not None else diagnostics.log_directory()
         self.closing = self.connected = self.ready = False
         root = QVBoxLayout(self)
@@ -160,16 +161,57 @@ class Panel(QWidget):
         frame.setObjectName("readings")
         grid = QGridLayout(frame)
         grid.setContentsMargins(20, 10, 20, 10)
+        grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(3)
-        self.headings, self.values = [], []
-        for col, title in enumerate(("PAN", "TILT", "ROLL · READ ONLY", "MODE", "FIRMWARE")):
+        self.angle_label = label("Angle", "settings")
+        self.angle_label.setMinimumWidth(76)
+        grid.addWidget(self.angle_label, 1, 0)
+        total = label("Total", "caption")
+        total.setToolTip("Signed rotation from zero, including full turns. Opposite turns cancel.")
+        grid.addWidget(total, 2, 0)
+        self.headings, self.values, self.totals = [], [], []
+        for col, title in enumerate(("PAN", "TILT", "ROLL · READ ONLY", "MODE", "FIRMWARE"), 1):
             self.headings.append(label(title, "caption"))
             self.values.append(label("—", "value"))
             grid.addWidget(self.headings[-1], 0, col)
             grid.addWidget(self.values[-1], 1, col)
-            grid.setColumnStretch(col, 1)
+            grid.setColumnStretch(col, 4 if col <= 3 else 3)
+            if col <= 3:
+                field = label("—", "total")
+                field.setToolTip(total.toolTip())
+                self.totals.append(field)
+                grid.addWidget(field, 2, col)
         self.firmware = self.values[-1]
+        self.zero = button("Zero angles", "reference")
+        self.zero.setToolTip("Set all three angles and rotation totals to zero here.")
+        self.zero.clicked.connect(lambda: self._set_zero(self.reading))
+        self.clear_zero = button("Clear zero", "reference")
+        self.clear_zero.setToolTip("Restore the gimbal reference and turns since connection.")
+        self.clear_zero.clicked.connect(lambda: self._set_zero(None))
+        actions = QVBoxLayout()
+        actions.setSpacing(4)
+        actions.addWidget(self.zero)
+        actions.addWidget(self.clear_zero)
+        grid.addLayout(actions, 0, 6, 3, 1)
         return frame
+
+    def _set_zero(self, reference):
+        if not self.connected or self.request is not None:
+            return
+        self.zero_reference = reference
+        self._show_angles(self.reading)
+        self._controls()
+
+    def _show_angles(self, status):
+        self.reading = status
+        self.angle_label.setText("From zero" if self.zero_reference else "Angle")
+        for field, value, absolute in zip(
+            self.values[:3], status.angles(self.zero_reference), status.angles(), strict=True
+        ):
+            field.setText(f"{value:+.2f}°")
+            field.setToolTip(f"Unadjusted angle {absolute:+.2f}°" if self.zero_reference else "")
+        for field, value in zip(self.totals, status.totals(self.zero_reference), strict=True):
+            field.setText(f"{value:+.2f}°")
 
     def _joystick(self):
         frame, layout = card("Joystick", "Drag and hold · Release to stop", self.response)
@@ -273,10 +315,8 @@ class Panel(QWidget):
             return
         self.worker.status_pending.clear()
         self.connected = True
-        for field, value in zip(
-            self.values[:3], (status.pan, status.tilt, status.roll), strict=True
-        ):
-            field.setText(f"{value:+.2f}°")
+        if self.request is None:
+            self._show_angles(status)
         self.values[3].setText(status.mode_name)
         self.firmware.setText(firmware)
         self.link.setText("Disconnect")
@@ -288,6 +328,8 @@ class Panel(QWidget):
     def _controls(self):
         armed = self.enable.isChecked()
         idle = self.request is None
+        self.zero.setEnabled(self.connected and idle and self.reading is not None)
+        self.clear_zero.setEnabled(self.connected and idle and self.zero_reference is not None)
         self.enable.setEnabled(self.ready and (armed or idle))
         self.enable.setText("Disable motion" if armed else "Enable motion")
         for widget in (self.response, self.input, self.duration, self.record, self.licenses):
@@ -371,11 +413,13 @@ class Panel(QWidget):
             self.request.cancel()
             self._zero_commands()
 
-    @Slot(object, float, float)
-    def command(self, request, pan, tilt):
+    @Slot(object, float, float, object)
+    def command(self, request, pan, tilt, status):
         if request is self.request and not request.cancelled.is_set():
             self.commands[0].setText(f"{pan:+.2f}%")
             self.commands[1].setText(f"{tilt:+.2f}%")
+            if status != self.reading:
+                self._show_angles(status)
 
     def _zero_commands(self):
         for widget in self.commands:
@@ -393,6 +437,7 @@ class Panel(QWidget):
     def _complete(self, request, before, after, trace, interrupted):
         if request is not self.request or self.worker.stopping.is_set():
             return
+        self._show_angles(after)
         self._clear_request()
         title = "Joystick" if isinstance(request, Hold) else request.direction.title()
         pan, tilt = after.change(before)
@@ -430,8 +475,12 @@ class Panel(QWidget):
         self.link.setText("Scan for devices")
         self.badge.setText("DISCONNECTED")
         self.note.setText(worker.error or "Disconnected. Scan to choose a device again.")
-        for field in self.values:
+        self.reading = self.zero_reference = None
+        self.angle_label.setText("Angle")
+        for field in self.values + self.totals:
             field.setText("—")
+        for field in self.values[:3]:
+            field.setToolTip("")
         if self.closing:
             self.close()
 

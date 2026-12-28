@@ -5,7 +5,7 @@ import pytest
 
 from crane3s import link
 from crane3s.__main__ import main
-from crane3s.link import Status, connect
+from crane3s.link import AXES, AngleTracker, Status, connect
 from crane3s.protocol import WRITE, Decoder, Encoder, Register, angle
 
 # Protocol-only vectors from the supplied tests. No device or transport metadata.
@@ -61,10 +61,114 @@ def test_axes_and_signs(direction, values):
     assert [int.from_bytes(f[10:12], "little") for f in tick] == values
 
 
+@pytest.mark.parametrize(
+    "counts, degrees",
+    [
+        (0, 0),
+        (1, 0.01),
+        (-19, -0.19),
+        (4_500, 45),
+        (9_000, 90),
+        (-9_000, -90),
+        (18_000, 180),
+        (-18_000, -180),
+        (18_001, -179.99),
+        (-18_001, 179.99),
+        (32_767, -32.33),
+        (-32_768, 32.32),
+    ],
+)
+def test_signed_angle_scale(counts, degrees):
+    raw = counts & 0xFFFF
+    assert angle(raw) == degrees
+
+
 def test_angles_and_change_at_wrap():
-    assert angle(0x0700) == 9.84375
-    assert angle(0xFFED) == pytest.approx(-0.10437, abs=0.00001)
     assert Status(-179, 179, 0, 1).change(Status(179, -179, 0, 1)) == (2, -2)
+    before = Status(179.99, -179.99, 179, 1)
+    after = Status(-179.99, 179.99, -178, 1)
+    assert after.angles(before) == (0.02, -0.02, 3)
+    assert after.change(before) == (0.02, -0.02)
+    assert Status(180, -180, 0, 1).angles(Status(-180, 180, 180, 1)) == (0, 0, -180)
+    assert Status(179.99, -179.99, 0, 1).change(Status(-0.01, 0.01, 0, 1)) == (180, -180)
+
+
+def test_first_sample_starts_at_the_signed_angles(ble):
+    async def read():
+        async with connect(ble.choice) as crane:
+            return await crane.status()
+
+    ble.values[Register.PAN] = 18_001
+    ble.values[Register.TILT] = 9_000
+    ble.values[Register.ROLL] = (-4_500) & 0xFFFF
+    status = asyncio.run(read())
+    assert status.angles() == (-179.99, 90, -45)
+    assert status.totals() == status.angles()
+    assert [f[8] for f in ble.writes] == [4, 0x24, 0x22, 0x23, 0x27]
+    assert not ble.joystick
+
+
+def test_signed_totals_include_full_turns_reversals_and_custom_zero(ble):
+    async def scenario():
+        async with connect(ble.choice) as crane:
+
+            async def at(pan, tilt, roll):
+                for axis, degrees in zip(AXES, (pan, tilt, roll), strict=True):
+                    ble.values[axis] = (degrees * 100) & 0xFFFF
+                return await crane.status()
+
+            start = await at(0, 0, 0)
+            for _ in range(3):
+                for degrees in (90, 180, -90, 0):
+                    full = await at(degrees, -degrees, degrees)
+            assert full.angles() == (0, 0, 0)
+            assert full.totals() == (1080, -1080, 1080)
+            assert full.change(start) == (1080, -1080)
+            assert full.totals(full) == (0, 0, 0)
+            for degrees in (-90, -180, 90, 0, -90):
+                reverse = await at(degrees, -degrees, 0)
+            assert reverse.totals() == (630, -630, 1080)
+            assert reverse.angles(full) == (-90, 90, 0)
+            assert reverse.totals(full) == (-450, 450, 0)
+            assert reverse.change(full) == (-450, 450)
+            assert full.totals() == (1080, -1080, 1080)
+
+        async with connect(ble.choice) as crane:
+            again = await crane.status()
+            assert again.totals() == (-90, 90, 0)
+
+    asyncio.run(scenario())
+    assert not ble.joystick
+
+
+def test_totals_keep_centidegree_precision_through_many_crossings():
+    tracker = AngleTracker()
+    for axis in AXES:
+        tracker.record(axis, 17_999)
+    zero = tracker.snapshot(1)
+    for _ in range(1_000):
+        for counts in (18_000, -18_000, -17_999, -9_000, 0, 9_000, 17_999):
+            tracker.record(Register.PAN, counts & 0xFFFF)
+        for counts in (-17_999, 17_999):
+            tracker.record(Register.ROLL, counts & 0xFFFF)
+    tracker.record(Register.PAN, 18_000)
+    now = tracker.snapshot(1)
+    assert now.totals(zero) == (360_000.01, 0, 0)
+    assert now.angles(zero) == (0.01, 0, 0)
+
+
+def test_interrupted_idle_poll_still_counts_a_received_axis(ble):
+    async def scenario():
+        async with connect(ble.choice) as crane:
+            ble.values[Register.PAN] = 0
+            origin = await crane.status()
+            for pan in (12_000, -12_000):
+                ble.values[Register.PAN] = pan & 0xFFFF
+                assert await crane.status(interrupted=lambda: True) is None
+            ble.values[Register.PAN] = 0
+            assert (await crane.status()).totals(origin) == (360, 0, 0)
+
+    asyncio.run(scenario())
 
 
 def test_probe_only_reads_then_disconnects(ble, capsys, answers):
@@ -72,7 +176,7 @@ def test_probe_only_reads_then_disconnects(ble, capsys, answers):
     assert main(["--probe"]) == 0
     assert ble.scans == 1 and not ble.is_connected and not ble.joystick
     assert [f[8] for f in ble.writes] == [4, 0x24, 0x22, 0x23, 0x27]
-    assert "1.83 | L | pan +9.84 | tilt -0.10 | roll +0.00" in capsys.readouterr().out
+    assert "1.83 | L | pan +17.92 | tilt -0.19 | roll +0.00" in capsys.readouterr().out
 
 
 def test_no_fallback_to_nearby_gimbal_or_unexpected_endpoint(ble, answers):

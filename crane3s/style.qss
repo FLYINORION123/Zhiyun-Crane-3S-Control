@@ -23,6 +23,7 @@ QLabel#value, QLabel#command {
     color: #e8f1f6;
 }
 QLabel#command { color: #56dfc8; }
+QLabel#total { font: 14px "Consolas"; color: #aec5d7; }
 QLabel#badge {
     color: #63ddca;
     font-weight: 600;
@@ -41,6 +42,7 @@ QPushButton {
 }
 QPushButton:hover { background: #2d475b; }
 QPushButton:pressed { background: #3b576b; }
+QPushButton#reference { padding: 4px 14px; }
 QPushButton#primary { color: #0a2826; background: #59dfc6; border-color: #59dfc6; }
 QPushButton#primary:hover { background: #89eed9; }
 QPushButton#primary:checked { color: #f1ce78; background: #40351f; border-color: #c79b44; }

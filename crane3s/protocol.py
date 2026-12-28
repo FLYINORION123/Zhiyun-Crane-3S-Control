@@ -35,9 +35,27 @@ def nudge_vector(direction, percent):
     return x * percent, y * percent
 
 
+def wrap_counts(counts):
+    """Wrap a reading or difference of up to one turn, keeping the sign at ±180°."""
+    if counts > 18_000:
+        counts -= 36_000
+    elif counts < -18_000:
+        counts += 36_000
+    return counts
+
+
+def angle_counts(raw):
+    """Interpret the pan, tilt and roll registers as signed hundredths of a degree."""
+    return wrap_counts(raw if raw < 0x8000 else raw - 0x10000)
+
+
 def angle(raw):
-    """Interpret a signed 16-bit register as a fraction of a turn."""
-    return (raw if raw < 0x8000 else raw - 0x10000) * 360 / 0x10000
+    return angle_counts(raw) / 100
+
+
+def angle_change(current, previous):
+    """Shortest signed change, rounded to register precision before wrapping."""
+    return wrap_counts(round((current - previous) * 100)) / 100
 
 
 def commanded(frame):

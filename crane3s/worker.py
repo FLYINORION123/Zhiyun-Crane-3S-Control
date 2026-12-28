@@ -16,7 +16,7 @@ class Worker(QThread):
     connecting = Signal()
     telemetry = Signal(object, str, bool)
     unsafe = Signal()
-    command = Signal(object, float, float)
+    command = Signal(object, float, float, object)
     completed = Signal(object, object, object, object, bool)
 
     def __init__(self):
@@ -95,7 +95,7 @@ class Worker(QThread):
                 if not self.status_pending.is_set():
                     self.status_pending.set()
                     self.telemetry.emit(status, crane.firmware, ready)
-                refresh = loop.time() + 0.35
+                refresh = loop.time() + 0.20
                 while self.requests.empty() and loop.time() < refresh:
                     crane.check_link()
                     await asyncio.sleep(0.01)
@@ -105,14 +105,16 @@ class Worker(QThread):
                         status = updated
                 if not self.requests.empty():
                     request, record = self.requests.get_nowait()
-                    status = await self._perform(crane, status, request, record)
+                    status = await self._perform(crane, request, record)
 
-    async def _perform(self, crane, before, request, record):
+    async def _perform(self, crane, request, record):
+        # An interrupted idle read may have refreshed only some of the axes.
+        before = crane.angles.snapshot(crane.mode)
         trace = []
         losses = crane.losses
 
         def report(tick, position, pan, tilt):
-            self.command.emit(request, pan, tilt)
+            self.command.emit(request, pan, tilt, crane.angles.snapshot(crane.mode))
             if record:
                 trace.append((tick, *position, pan, tilt))
 

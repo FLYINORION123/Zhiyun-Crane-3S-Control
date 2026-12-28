@@ -4,6 +4,7 @@ import asyncio
 import csv
 import os
 from pathlib import Path
+from threading import Event
 from time import monotonic, sleep
 
 import pytest
@@ -158,6 +159,117 @@ def test_disarmed_start_hardware_mode_change_and_reconnect(panel, ble):
     assert not list(panel.output.iterdir())
 
 
+def test_zero_angles_is_local_reversible_and_scoped_to_one_connection(panel, ble):
+    def displayed():
+        return [field.text() for field in panel.values[:3]]
+
+    def totals():
+        return [field.text() for field in panel.totals]
+
+    assert not panel.zero.isEnabled() and not panel.clear_zero.isEnabled()
+    assert displayed() == totals() == ["—"] * 3
+    ble.values[Register.MODE] = 0  # Zeroing should work without entering Lock mode.
+    ble.values[Register.PAN] = 17_900
+    ble.values[Register.ROLL] = (-17_900) & 0xFFFF
+    choose_device(panel)
+    until(panel.zero.isEnabled)
+    assert not panel.clear_zero.isEnabled() and not panel.enable.isEnabled()
+    assert displayed() == ["+179.00°", "-0.19°", "-179.00°"]
+    assert totals() == displayed()
+    panel.zero.click()
+    assert panel.angle_label.text() == "From zero" and panel.clear_zero.isEnabled()
+    assert displayed() == ["+0.00°"] * 3
+    assert totals() == displayed()
+
+    ble.values[Register.PAN] = (-17_900) & 0xFFFF
+    ble.values[Register.TILT] = 8_981
+    ble.values[Register.ROLL] = 17_900
+    until(lambda: displayed() == ["+2.00°", "+90.00°", "-2.00°"])
+    assert "+89.81°" in panel.values[1].toolTip()
+    assert totals() == displayed()
+    panel.zero.click()
+    assert totals() == displayed() == ["+0.00°"] * 3
+    panel.clear_zero.click()
+    assert displayed() == ["-179.00°", "+89.81°", "+179.00°"]
+    assert totals() == ["+181.00°", "+89.81°", "-181.00°"]
+    assert not panel.clear_zero.isEnabled()
+    panel.zero.click()
+    panel.link.click()
+    assert not panel.zero.isEnabled() and not panel.clear_zero.isEnabled()
+    until(lambda: panel.worker is None)
+    assert displayed() == totals() == ["—"] * 3
+    assert not panel.values[1].toolTip()
+    choose_device(panel)
+    until(panel.zero.isEnabled)
+    assert displayed() == ["-179.00°", "+89.81°", "+179.00°"]
+    assert totals() == displayed()
+    assert panel.angle_label.text() == "Angle" and not panel.clear_zero.isEnabled()
+    assert not ble.joystick and not list(panel.output.iterdir())
+
+
+def test_zeroed_nudge_freezes_both_rows_and_logs_unoffset_degrees(panel, ble):
+    async def tilt_up(_frame):
+        ble.values[Register.TILT] = 8_981  # +90° from the initial -0.19°.
+
+    ble.on_joystick = tilt_up
+    panel.record.setChecked(True)
+    choose_device(panel)
+    until(panel.enable.isEnabled)
+    panel.zero.click()
+    panel.enable.click()
+    panel.arrows["up"].click()
+    assert not panel.zero.isEnabled() and not panel.clear_zero.isEnabled()
+    assert panel.headings[1].text() == "LAST TILT"
+    assert panel.values[1].text() == "+0.00°"
+    assert panel.totals[1].text() == "+0.00°"
+    until(lambda: panel.request is None)
+    assert panel.values[1].text() == "+90.00°"
+    assert panel.totals[1].text() == "+90.00°"
+    assert "Δ tilt +90.00°" in panel.last.text()
+    assert panel.zero.isEnabled() and panel.clear_zero.isEnabled()
+    with panel.log.open(newline="", encoding="utf-8") as stream:
+        (row,) = csv.DictReader(stream)
+    assert float(row["tilt_before_deg"]) == -0.19
+    assert float(row["tilt_after_deg"]) == 89.81
+    assert float(row["tilt_change_deg"]) == 90
+    assert row["app_version"] == __version__
+
+
+def test_interrupted_idle_read_sets_the_latest_motion_baseline(panel, ble, monkeypatch):
+    ble.values[Register.PAN] = 0
+    panel.record.setChecked(True)
+    choose_device(panel)
+    until(panel.enable.isEnabled)
+    panel.enable.click()
+    reading, proceed = Event(), Event()
+    send = ble.write_gatt_char
+
+    async def delay_idle_pan(char, frame, **kwargs):
+        if frame[8] == Register.PAN and not reading.is_set():
+            reading.set()
+            assert await asyncio.to_thread(proceed.wait, 1)
+            ble.values[Register.PAN] = 12_000
+        await send(char, frame, **kwargs)
+
+    async def rotate(_frame):
+        ble.values[Register.PAN] = (-12_000) & 0xFFFF
+
+    monkeypatch.setattr(ble, "write_gatt_char", delay_idle_pan)
+    ble.on_joystick = rotate
+    until(reading.is_set)
+    panel.arrows["right"].click()
+    proceed.set()
+    until(lambda: panel.request is None)
+    # +120° before the action, then another +120° during it.
+    assert panel.totals[0].text() == "+240.00°"
+    assert "Δ pan +120.00°" in panel.last.text()
+    with panel.log.open(newline="", encoding="utf-8") as stream:
+        (row,) = csv.DictReader(stream)
+    assert float(row["pan_before_deg"]) == 120
+    assert float(row["pan_after_deg"]) == -120
+    assert float(row["pan_change_deg"]) == 120
+
+
 def test_settings_are_grouped_with_the_control_they_affect(panel):
     joystick = panel.stick.parentWidget()
     nudge = panel.arrows["up"].parentWidget()
@@ -255,11 +367,15 @@ def test_interrupt_active_press(panel, ble, action):
 def test_dropped_link_does_not_reconnect(panel, ble):
     choose_device(panel)
     until(panel.enable.isEnabled)
+    panel.zero.click()
+    assert panel.clear_zero.isEnabled()
     panel.enable.click()
     ble.is_connected = False
     until(lambda: panel.worker is None)
     assert "disconnected" in panel.note.text()
     assert not panel.enable.isChecked() and not panel.enable.isEnabled()
+    assert panel.zero_reference is None and not panel.zero.isEnabled()
+    assert all(field.text() == "—" for field in panel.values + panel.totals)
     assert ble.scans == 1 and not ble.joystick
 
 
@@ -326,6 +442,9 @@ def test_drag_hold_reverse_release_and_refresh(panel, ble):
     QTest.mouseMove(stick, center + QPoint(76, -54))
     until(lambda: len(ble.deflected) >= 16)
     assert panel.headings[0].text() == "LAST PAN"
+    assert not panel.zero.isEnabled()
+    assert panel.values[0].text() == "+17.92°"
+    assert panel.totals[0].text() == "+17.92°"
     assert all(field.text().startswith("+") for field in panel.commands)
     assert [commanded(frame) for frame in ble.deflected[-2:]] == pytest.approx(
         [float(field.text()[:-1]) for field in reversed(panel.commands)], abs=0.01
@@ -341,27 +460,61 @@ def test_drag_hold_reverse_release_and_refresh(panel, ble):
     assert (stick.position.x() ** 2 + stick.position.y() ** 2) == pytest.approx(1)
     assert all(frame[8] != 2 for frame in ble.deflected)
     start = ble.writes.index(ble.joystick[0])
-    assert ble.writes[start:] == ble.joystick
+    assert [f for f in ble.writes[start:] if f[9] == 0x10] == ble.joystick
+    assert all(f[9] == 0x10 or f[8] in (0x24, 0x22, 0x23) for f in ble.writes[start:])
 
     ble.values[Register.PAN] = 0
     QTest.mouseRelease(stick, Qt.MouseButton.LeftButton, pos=QPoint(-40, -50))
     assert hold.cancelled.is_set() and stick.position.isNull()
-    panel.command(hold, 12, -8)  # A queued Qt signal from before release.
+    panel.command(hold, 12, -8, panel.reading)  # A queued Qt signal from before release.
     assert_stopped(panel, ble)
     assert panel.enable.isChecked() and stick.isEnabled()
     until(lambda: panel.values[0].text() == "+0.00°")
+    assert panel.totals[0].text() == "+0.00°" and panel.zero.isEnabled()
     assert panel.headings[0].text() == "PAN"
     until(lambda: bool(stick.toolTip()))
     with Path(stick.toolTip()).open(newline="", encoding="utf-8") as stream:
         trace = list(csv.DictReader(stream))
     assert ble.name not in str(trace) and ble.address not in str(trace)
-    assert float(trace[0]["pan_before_deg"]) == pytest.approx(9.84375)
+    assert trace[0]["app_version"] == __version__
+    assert float(trace[0]["pan_before_deg"]) == 17.92
     assert float(trace[-1]["pan_after_deg"]) == 0
     assert float(trace[-1]["pan_percent"]) < 0
 
 
-def test_stationary_drag_outlasts_idle_status_timeout(panel, ble):
-    # Valid passive heartbeats keep the stream alive with no register reads.
+def test_three_pan_turns_in_one_hold_are_visible_before_release(panel, ble, monkeypatch):
+    ble.values[Register.PAN] = 0
+    panel.record.setChecked(True)
+    center = grab_stick(panel)
+    send = ble.write_gatt_char
+    readings = iter([9_000, 18_000, -9_000, 0] * 3)
+
+    async def rotating(char, frame, **kwargs):
+        if frame[8] == Register.PAN and ble.deflected:
+            ble.values[Register.PAN] = next(readings, 0) & 0xFFFF
+        await send(char, frame, **kwargs)
+
+    monkeypatch.setattr(ble, "write_gatt_char", rotating)
+    QTest.mouseMove(panel.stick, center + QPoint(80, 0))
+    until(lambda: panel.totals[0].text() == "+1080.00°", timeout=6)
+    assert panel.stick.dragging and panel.values[0].text() == "+0.00°"
+    assert not panel.zero.isEnabled()
+    QTest.mouseRelease(panel.stick, Qt.MouseButton.LeftButton)
+    assert_stopped(panel, ble)
+    assert panel.totals[0].text() == "+1080.00°"
+    assert "Δ pan +1080.00°" in panel.last.text()
+    with panel.log.open(newline="", encoding="utf-8") as stream:
+        first = next(csv.DictReader(stream))
+    assert float(first["pan_before_deg"]) == float(first["pan_after_deg"]) == 0
+    assert float(first["pan_change_deg"]) == 1080
+    panel.zero.click()
+    assert panel.totals[0].text() == panel.values[0].text() == "+0.00°"
+    panel.clear_zero.click()
+    assert panel.totals[0].text() == "+1080.00°"
+
+
+def test_stationary_drag_outlasts_missing_angle_replies(panel, ble):
+    # Passive heartbeats keep the stream alive even when angle replies are missing.
     async def heartbeat(frame):
         if len(ble.joystick) % 60 == 0:
             ble.callback(None, ble.heartbeat())
@@ -370,12 +523,15 @@ def test_stationary_drag_outlasts_idle_status_timeout(panel, ble):
     center = grab_stick(panel)
     QTest.mouseMove(panel.stick, center + QPoint(80, 0))
     until(lambda: bool(ble.deflected))
+    ble.silent = True
     start = len(ble.writes)
     deadline = monotonic() + 2.7
     until(lambda: monotonic() > deadline)
     assert panel.stick.dragging and panel.enable.isChecked()
-    assert all(frame[9] == 0x10 for frame in ble.writes[start:])
+    assert {f[8] for f in ble.writes[start:] if f[9] == 0} == {0x24, 0x22, 0x23}
     assert len(ble.deflected) > 50
+    assert panel.totals[0].text() == "+17.92°"
+    ble.silent = False
     QTest.mouseRelease(panel.stick, Qt.MouseButton.LeftButton)
     assert_stopped(panel, ble)
 

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from uuid import uuid4
 
+from . import __version__
 from .motion import Hold
 
 
@@ -37,7 +38,8 @@ def save(directory, firmware, request, before, after, trace, interrupted):
         rows = [(request.direction, request.milliseconds, request.percent)]
     with path.open("x", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow((*common, *fields))
+        # Keep the existing columns in place and distinguish logs using the old angle scale.
+        writer.writerow((*common, *fields, "app_version"))
         for row in rows:
-            writer.writerow((*common.values(), *row))
+            writer.writerow((*common.values(), *row, __version__))
     return path

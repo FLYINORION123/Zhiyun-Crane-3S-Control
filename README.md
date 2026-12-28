@@ -2,17 +2,19 @@
 
 Pan and tilt a CRANE 3S over local Bluetooth Low Energy (BLE). Drag the on-screen joystick for a smooth move or tap an arrow for a short nudge. The panel shows the operating mode, firmware and estimated pan, tilt and roll angles. Roll is read-only.
 
+Version 1.1.0 corrects the [angle readouts](docs/CONTROLS.md#angle-readouts) for all three axes. **Angle** shows the current position within ±180°. **Total** includes full turns observed during movement. Click **Zero angles** to start both rows at zero without moving the gimbal. After three complete right turns, pan reads 0° and **Total** reads +1080°. **Clear zero** restores the original reference.
+
 ## Get started on Windows 11 x64
 
-[Run from source](docs/DEVELOPMENT.md#start-without-a-gimbal) with Python 3.13 or [build a standalone EXE](docs/DEVELOPMENT.md#build-the-one-file-exe). You can run the tests without a gimbal. Connecting to a CRANE 3S requires Bluetooth LE.
-
-Download `Crane3SControl-1.0.0.exe` from the [v1.0.0 release](https://github.com/FLYINORION123/Zhiyun-Crane-3S-Control/releases/tag/v1.0.0). The standalone app runs without installing Python. Before opening it, run this PowerShell command in the download folder and compare the result with the SHA-256 in the release notes.
+Download [Crane3SControl-1.1.0.exe](https://github.com/FLYINORION123/Zhiyun-Crane-3S-Control/releases/download/v1.1.0/Crane3SControl-1.1.0.exe). The standalone app needs no installer or Python setup. Before opening it, run this PowerShell command in the download folder and compare the result with the SHA-256 in the [v1.1.0 release notes](https://github.com/FLYINORION123/Zhiyun-Crane-3S-Control/releases/tag/v1.1.0).
 
 ```powershell
-Get-FileHash .\Crane3SControl-1.0.0.exe -Algorithm SHA256
+Get-FileHash .\Crane3SControl-1.1.0.exe -Algorithm SHA256
 ```
 
 If the hash differs or Windows flags the file, stop and [report the problem](SECURITY.md#reporting-a-problem). Leave quarantined files in quarantine even if the hash matches.
+
+You can also [run from source](docs/DEVELOPMENT.md#start-without-a-gimbal) with Python 3.13 or [build the EXE](docs/DEVELOPMENT.md#build-the-one-file-exe). The tests run without a gimbal. Connecting to a CRANE 3S requires Bluetooth LE.
 
 ## Try it on your gimbal
 
@@ -21,7 +23,7 @@ If the hash differs or Windows flags the file, stop and [report the problem](SEC
 3. For a first move, select **L (Lock)** with the gimbal’s MODE button. Under **Nudge settings**, set **Input** to **5%** and **Duration** to **80 ms**. Click **Enable motion** and tap one arrow.
 4. Press **Esc** or **Stop** to disarm. Keep the hardware controls within reach. A lost connection can prevent a software stop.
 
-The protocol is reverse engineered. [Hardware checks](SECURITY.md#hardware-checks) cover one CRANE 3S on firmware **v1.83**. Input percentages describe stick deflection. Travel varies with the rig.
+The protocol is reverse engineered. [Hardware checks](SECURITY.md#hardware-checks) cover one CRANE 3S on firmware **v1.83**. Input percentages describe stick deflection. Travel varies with the rig. The app samples angles between joystick updates. If an axis moves 180° or more between successful readings, **Total** can miss turns or show the wrong direction.
 
 ## What you could build
 

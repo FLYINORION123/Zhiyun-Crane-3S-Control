@@ -1,14 +1,15 @@
 """Exercise the same command loop as the live panel, with no hardware or Qt."""
 
 import asyncio
+from binascii import crc_hqx
 from itertools import pairwise
 from math import hypot
 from time import monotonic
 
 import pytest
 
-from crane3s import motion
-from crane3s.link import connect
+from crane3s import link, motion
+from crane3s.link import AXES, connect
 from crane3s.motion import PERIOD, AxisSettings, Hold, Settings
 from crane3s.protocol import Encoder, Register, commanded
 
@@ -92,7 +93,8 @@ def test_axis_frames_support_fractional_inputs_and_sequence_wrap():
         encoder.joystick("right", 26)
 
 
-def test_stationary_hold_cadence_includes_write_time_and_no_polling(ble):
+@pytest.mark.parametrize("track", [False, True])
+def test_stationary_hold_cadence_includes_writes_and_optional_samples(ble, track):
     ticks = []
     starts = []
 
@@ -103,6 +105,9 @@ def test_stationary_hold_cadence_includes_write_time_and_no_polling(ble):
 
     async def scenario():
         async with connect(ble.choice) as crane:
+            if track:
+                await crane.status()
+            start = len(ble.writes)
             hold = active()
 
             def report(tick, position, pan, tilt):
@@ -117,8 +122,20 @@ def test_stationary_hold_cadence_includes_write_time_and_no_polling(ble):
             await writer
             assert hold.cancelled.is_set()
             assert len(ble.joystick) == 16 * 3 + 6
-            assert all(f[9] == 0x10 for f in ble.writes[2:])
-            assert [f[8] for f in ble.writes[:2]] == [Register.FIRMWARE, Register.MODE]
+            assert ble.writes[start][8] == Register.MODE
+            commands = ble.writes[start + 1 :]
+            assert commands[-6:] == ble.joystick[-6:]
+            assert all(b[6] == (a[6] + 1) % 256 for a, b in pairwise(ble.writes))
+            queries = []
+            for i, frame in enumerate(commands):
+                if frame[9] == 0x10:
+                    continue
+                assert track and frame[9] == 0
+                assert [f[8] for f in commands[i - 3 : i]] == [1, 2, 3]
+                queries.append(frame[8])
+            if track:
+                assert 3 <= len(queries) <= 8
+                assert queries == list(AXES * 3)[: len(queries)]
 
     ble.on_joystick = delay
     asyncio.run(scenario())
@@ -127,6 +144,134 @@ def test_stationary_hold_cadence_includes_write_time_and_no_polling(ble):
     assert (starts[15] - starts[0]) / 15 == pytest.approx(PERIOD, abs=0.008)
     assert min(b - a for a, b in pairwise(starts[:16])) > PERIOD * 0.6
     neutral(ble)
+
+
+@pytest.mark.parametrize("fault", ["no_reply", "cancel_task", "stalled_write"])
+def test_motion_query_never_blocks_neutral_or_overwrites_later_status(ble, monkeypatch, fault):
+    async def scenario():
+        async with connect(ble.choice) as crane:
+            start = await crane.status()
+            send = ble.write_gatt_char
+            queried = asyncio.Event()
+            hold = active()
+
+            async def suspend_query(char, frame, **kwargs):
+                if frame[8] == Register.PAN:
+                    ble.silent = True
+                    await send(char, frame, **kwargs)
+                    ble.silent = False
+                    queried.set()
+                    if fault != "no_reply":
+                        await asyncio.sleep(5)
+                else:
+                    await send(char, frame, **kwargs)
+
+            monkeypatch.setattr(ble, "write_gatt_char", suspend_query)
+            task = asyncio.create_task(crane.stream(hold))
+            await asyncio.wait_for(queried.wait(), 1)
+            query = crane.pending
+            if fault == "cancel_task":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            elif fault == "stalled_write":
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(task, 0.25)
+                assert not task.cancelled()
+            else:
+                hold.cancel()
+                await asyncio.wait_for(task, 0.25)
+            assert query.reply.cancelled() and crane.pending is None
+            assert not crane.busy.locked()
+            neutral(ble)
+            # A late +120° reply must not create a phantom turn on the next -120° read.
+            body = query.header + (12_000).to_bytes(2, "little")
+            ble.callback(None, b"$>\x08\x00" + body + crc_hqx(body, 0).to_bytes(2, "little"))
+            monkeypatch.setattr(ble, "write_gatt_char", send)
+            ble.values[Register.PAN] = (-12_000) & 0xFFFF
+            assert (await crane.status()).change(start) == (-137.92, 0)
+
+    asyncio.run(scenario())
+
+
+def test_angle_poll_skips_a_nearly_spent_tick_without_consuming_an_axis(ble, monkeypatch):
+    async def scenario():
+        async with connect(ble.choice) as crane:
+            await crane.status()
+            now = monotonic()
+            monkeypatch.setattr(link, "monotonic", lambda: now)
+            count = len(ble.writes)
+            await crane._poll_angle(now + 0.001)
+            assert len(ble.writes) == count and crane.pending is None
+            await crane._poll_angle(now + PERIOD)
+            assert ble.writes[-1][8] == Register.PAN
+
+    asyncio.run(scenario())
+
+
+def test_motion_accepts_only_fresh_matching_angle_replies(ble, monkeypatch):
+    def respond(header, degrees, *, corrupt=False):
+        body = header + (degrees * 100 & 0xFFFF).to_bytes(2, "little")
+        crc = crc_hqx(body, 0) ^ int(corrupt)
+        ble.callback(None, b"$>\x08\x00" + body + crc.to_bytes(2, "little"))
+
+    async def scenario():
+        async with connect(ble.choice) as crane:
+            origin = await crane.status()
+            now = monotonic()
+            monkeypatch.setattr(link, "monotonic", lambda: now)
+            ble.silent = True
+            await crane._poll_angle(now + PERIOD)
+            header = crane.pending.header
+            respond(header, 120, corrupt=True)
+            respond(header[:4] + bytes((Register.TILT, 0)), 120)
+            respond(header[:2] + bytes((header[2] ^ 1,)) + header[3:], 120)
+            assert crane.angles.snapshot(1) == origin
+            now += 5 * PERIOD  # Expired, but the next poll hasn't started yet.
+            respond(header, 120)
+            assert crane.angles.snapshot(1) == origin
+            await crane._poll_angle(now + PERIOD)
+            tilt = crane.pending.header
+            now += PERIOD
+            respond(header, 120)
+            respond(tilt, -90)
+            respond(tilt, 60)  # Duplicate.
+            assert crane.angles.snapshot(1).angles() == (origin.pan, -90, origin.roll)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", ["mode", "heartbeat", "expired_input"])
+def test_angle_queries_cannot_keep_an_unsafe_hold_alive(ble, monkeypatch, fault):
+    async def scenario():
+        async with connect(ble.choice) as crane:
+            await crane.status()
+            hold = active()
+            send = ble.write_gatt_char
+
+            async def interrupt(char, frame, **kwargs):
+                await send(char, frame, **kwargs)
+                if frame[8] != Register.PAN:
+                    return
+                if fault == "mode":
+                    ble.values[Register.MODE] = 0
+                    lost = ble.heartbeat()
+                    ble.values[Register.MODE] = 1
+                    ble.callback(None, lost + ble.heartbeat())
+                elif fault == "heartbeat":
+                    crane.heartbeat -= link.HEARTBEAT_TIMEOUT + 1
+                else:
+                    monkeypatch.setattr(motion, "monotonic", lambda: hold.requested + 1)
+
+            monkeypatch.setattr(ble, "write_gatt_char", interrupt)
+            with pytest.raises(TimeoutError if fault == "expired_input" else ConnectionError):
+                await crane.stream(hold)
+            assert hold.cancelled.is_set() and crane.pending is None
+            assert ble.writes[-7][8] == Register.PAN
+            assert ble.writes[-6:] == ble.joystick[-6:]
+            neutral(ble)
+
+    asyncio.run(scenario())
 
 
 def test_latest_only_reversal_mid_drag_with_no_release(ble):

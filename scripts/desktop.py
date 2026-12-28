@@ -14,6 +14,7 @@ def self_test():
     from bleak.backends.scanner import get_platform_scanner_backend_type
     from PySide6.QtWidgets import QApplication
 
+    from crane3s import __version__
     from crane3s.panel import Panel
 
     get_platform_scanner_backend_type()
@@ -32,8 +33,11 @@ def self_test():
     )
     ok = (
         panel.worker is None
+        and panel.windowTitle() == f"Zhiyun Crane 3S Control {__version__}"
         and panel.badge.text() == "DISCONNECTED"
         and not panel.enable.isEnabled()
+        and not panel.zero.isEnabled()
+        and not panel.clear_zero.isEnabled()
         and not panel.record.isChecked()
         and panel.styleSheet()
         and not panel.windowIcon().pixmap(32, 32).isNull()
