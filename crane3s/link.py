@@ -1,0 +1,257 @@
+"""One BLE connection, one outstanding read or motion, and no automatic movement."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from time import monotonic
+
+import bleak
+
+from .discovery import Candidate, LinkError, validate
+from .motion import INPUT_TIMEOUT, PERIOD, Hold
+from .protocol import Decoder, Encoder, Register, angle, commanded, nudge_vector, number
+
+CONNECT_TIMEOUT = 12
+READ_TIMEOUT = 0.8
+WRITE_TIMEOUT = 0.12
+HEARTBEAT_TIMEOUT = 2.0
+
+
+@dataclass(frozen=True)
+class Status:
+    pan: float
+    tilt: float
+    roll: float
+    mode: int
+
+    @property
+    def mode_name(self):
+        return {0: "PF", 1: "L"}.get(self.mode, "Other")
+
+    def change(self, previous):
+        return tuple(
+            (a - b + 180) % 360 - 180
+            for a, b in ((self.pan, previous.pan), (self.tilt, previous.tilt))
+        )
+
+
+async def _finish(cleanup):
+    """Keep cleanup inside the connection and lock, even across repeated cancellation."""
+    task = asyncio.create_task(cleanup)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+async def _disconnect(client):
+    # Bleak removes notification subscriptions as part of disconnect.
+    try:
+        async with asyncio.timeout(3):
+            await client.disconnect()
+    except Exception:
+        raise LinkError("Disconnect failed. Check the device before reconnecting.") from None
+
+
+@asynccontextmanager
+async def connect(choice: Candidate, *, disarm=None):
+    choice.check_fresh()
+    client = bleak.BleakClient(
+        choice.device, timeout=CONNECT_TIMEOUT, winrt={"use_cached_services": False}
+    )
+    try:
+        try:
+            async with asyncio.timeout(CONNECT_TIMEOUT):
+                await client.connect()
+                write, notify = await validate(client, choice)
+                crane = Crane(client, write, disarm)
+                await client.start_notify(notify, crane.notification)
+                firmware = await crane._read(Register.FIRMWARE)
+                crane.firmware = f"{firmware // 100}.{firmware % 100:02d}"
+                async with asyncio.timeout(HEARTBEAT_TIMEOUT):
+                    await crane.ready.wait()
+                crane.check_link()
+        except TimeoutError:
+            raise LinkError("Connection or heartbeat timed out. Check power and rescan.") from None
+        yield crane
+    finally:
+        await _finish(_disconnect(client))
+
+
+def _never():
+    return False
+
+
+class Crane:
+    def __init__(self, client, write, disarm):
+        self.client, self.write = client, write
+        self.disarm = disarm
+        self.encoder, self.decoder = Encoder(), Decoder()
+        self.pending = None
+        self.busy = asyncio.Lock()
+        self.ready = asyncio.Event()
+        self.heartbeat = 0.0
+        self.mode = None
+        self.losses = 0
+
+    def notification(self, _sender, data):
+        for body in self.decoder.feed(data):
+            if len(body) == 12 and body[:4] == b"\x18\x15\x08\x00":
+                self.heartbeat, self.mode = monotonic(), body[4]
+                self.ready.set()
+                if self.mode != 1:
+                    self.losses += 1
+                    if self.disarm:
+                        self.disarm()
+            elif len(body) == 8 and self.pending:
+                expected, reply = self.pending
+                if not reply.done() and body[:6] == expected:
+                    reply.set_result(int.from_bytes(body[6:], "little"))
+
+    def check_link(self):
+        if not self.client.is_connected:
+            raise LinkError("Gimbal disconnected. Check it before reconnecting.")
+        if monotonic() - self.heartbeat > HEARTBEAT_TIMEOUT:
+            raise LinkError("Lost the gimbal heartbeat. Check the device and reconnect.")
+
+    async def _write(self, frame):
+        await self.client.write_gatt_char(self.write, frame, response=False)
+
+    async def _read(self, register):
+        if not self.client.is_connected:
+            raise LinkError("Gimbal disconnected. Please rescan.")
+        frame = self.encoder.read(register)
+        reply = asyncio.get_running_loop().create_future()
+        self.pending = (bytes((0x18, 0x12, frame[6], 0x10, register, 0)), reply)
+        try:
+            async with asyncio.timeout(READ_TIMEOUT):
+                await self._write(frame)
+                return await reply
+        except TimeoutError:
+            raise LinkError(f"Missing {register.name.lower()} reply. Check the gimbal.") from None
+        finally:
+            self.pending = None
+
+    @asynccontextmanager
+    async def _exclusive(self):
+        if self.busy.locked():
+            raise RuntimeError("Controller is busy")
+        async with self.busy:
+            yield
+
+    async def status(self, interrupted=_never):
+        async with self._exclusive():
+            self.check_link()
+            values = []
+            for register in (Register.PAN, Register.TILT, Register.ROLL, Register.MODE):
+                values.append(await self._read(register))
+                if interrupted():
+                    return None
+            self.check_link()
+            return Status(*(angle(v) for v in values[:3]), values[3])
+
+    async def jog(self, direction, percent, milliseconds, *, requested=None, stopped=_never):
+        vector = nudge_vector(direction, percent)
+        if type(milliseconds) is not int or not 40 <= milliseconds <= 500:
+            raise ValueError("Nudge duration must be 40–500 whole milliseconds")
+        now = monotonic()
+        requested = now if requested is None else number(requested, 0, now)
+        return await self._drive(stopped, requested, vector, milliseconds / 1000)
+
+    async def stream(self, hold: Hold, *, stopped=_never, report=None):
+        try:
+            return await self._drive(stopped, hold.requested, hold=hold, report=report)
+        finally:
+            hold.cancel()
+
+    async def _drive(
+        self, stopped, requested, vector=None, duration=None, *, hold=None, report=None
+    ):
+        def released():
+            return stopped() or (hold is not None and hold.sample() is None)
+
+        async with self._exclusive():
+            if released():
+                return False
+            self.check_link()
+            if monotonic() - requested >= INPUT_TIMEOUT:
+                raise TimeoutError("Motion request expired")
+            losses = self.losses
+            mode = await self._read(Register.MODE)
+            if released():
+                return False
+            if mode != 1 or self.mode != 1 or self.losses != losses:
+                raise ValueError("Select L mode on the gimbal before moving")
+            if monotonic() - requested >= INPUT_TIMEOUT:
+                raise TimeoutError("Motion request expired")
+
+            started = monotonic()
+            deadline = started + duration if duration is not None else None
+            attempted = False
+            tick = 0
+            if hold is not None:
+                vector = (0, 0)
+            try:
+                while True:
+                    start = monotonic()
+                    if released():
+                        return False
+                    if deadline is not None and start >= deadline:
+                        return True
+                    if hold is not None:
+                        position = hold.sample()
+                        if position is None:
+                            return False
+                        vector = hold.settings.step(vector, position, PERIOD)
+                    pending = self.encoder.frames(*vector)
+                    frames = []
+                    for _ in range(3):
+                        self.check_link()
+                        if self.losses != losses or self.mode != 1:
+                            raise LinkError("Gimbal left L mode. Check it before reconnecting.")
+                        if released():
+                            return False
+                        if deadline is not None and monotonic() >= deadline:
+                            return True
+                        # Allocate a sequence number only when attempting this axis.
+                        frame = next(pending)
+                        frames.append(frame)
+                        attempted = True
+                        try:
+                            async with asyncio.timeout(WRITE_TIMEOUT):
+                                await self._write(frame)
+                        except TimeoutError:
+                            if released():
+                                return False
+                            raise TimeoutError("Joystick write stalled") from None
+                    if hold is not None and report:
+                        report(tick, position, commanded(frames[2]), commanded(frames[0]))
+                    tick += 1
+                    # Count transmission time in each period. Never catch up with a burst.
+                    wake = start + PERIOD
+                    if deadline is not None:
+                        wake = min(wake, deadline)
+                    await asyncio.sleep(max(0, wake - monotonic()))
+            finally:
+                if attempted:
+                    await _finish(self._neutral())
+
+    async def _neutral(self):
+        failed = False
+        for _ in range(2):
+            for frame in self.encoder.joystick():
+                if not self.client.is_connected:
+                    raise LinkError("Gimbal disconnected. Neutral could not be delivered.")
+                try:
+                    async with asyncio.timeout(WRITE_TIMEOUT):
+                        await self._write(frame)
+                except Exception:
+                    # Still try every other axis. Never retry deflected frames.
+                    failed = True
+        if failed:
+            raise LinkError("Neutral command failed. Check the gimbal immediately.")

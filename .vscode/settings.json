@@ -1,0 +1,10 @@
+{
+    "python.defaultInterpreterPath": "${workspaceFolder}/.venv",
+    "python.testing.pytestEnabled": true,
+    "python.testing.pytestArgs": ["tests"],
+    "python.testing.unittestEnabled": false,
+    "files.eol": "\n",
+    "git.confirmSync": true,
+    "git.followTagsWhenSync": false,
+    "git.postCommitCommand": "none"
+}
