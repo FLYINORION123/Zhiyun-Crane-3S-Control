@@ -3,16 +3,20 @@
 import os
 import sys
 from binascii import crc_hqx
+from contextlib import asynccontextmanager
 from time import monotonic
 from types import SimpleNamespace
 
 import bleak
 import pytest
+from bleak.exc import BleakDeviceNotFoundError
 
+from crane3s import discovery
 from crane3s.discovery import Candidate
 from crane3s.protocol import DEVICE_NAME, NOTIFY, SERVICE, WRITE, Register
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
+pytest_plugins = ["tests.qt_panel"]
 
 
 def incoming(body):
@@ -27,11 +31,14 @@ class FakeBle:
         self.hints = [SERVICE]
         self.has_service = True
         self.clients = []
+        self.direct_attempts = []
+        self.reachable_while_hidden = False
         self.disconnections = 0
         self.is_connected = False
         self.services = self
         self.properties = {WRITE: ["write-without-response"], NOTIFY: ["notify"]}
         self.scans = 0
+        self.scanning = False
         self.writes = []
         self.values = {
             Register.PAN: 0x0700,
@@ -63,8 +70,29 @@ class FakeBle:
             for d in self.nearby
         }
 
+    async def windows_connections(self):
+        return []
+
+    @asynccontextmanager
+    async def __call__(self, *, detection_callback):
+        assert not self.scanning
+        self.scanning = True
+        self.detect = detection_callback
+        try:
+            found = await self.discover(timeout=2, return_adv=True)
+            for device, adv in found.values():
+                detection_callback(device, adv)
+            yield
+        finally:
+            self.scanning = False
+
     def client(self, device, *, timeout, winrt):
-        assert device in self.nearby and timeout > 0
+        assert timeout > 0 and not self.scanning
+        if device not in self.nearby:
+            assert device in self.clients  # Only the previously verified device.
+            self.direct_attempts.append(device)
+            if not device.reachable_while_hidden:
+                raise BleakDeviceNotFoundError(device.address)
         assert winrt["use_cached_services"] is False
         self.clients.append(device)
         return device
@@ -123,6 +151,7 @@ class FakeBle:
 @pytest.fixture(autouse=True)
 def ble(monkeypatch):
     device = FakeBle()
+    monkeypatch.setattr(discovery, "_windows_connections", device.windows_connections)
     monkeypatch.setattr(bleak, "BleakScanner", device)
     monkeypatch.setattr(bleak, "BleakClient", device.client)
     return device

@@ -8,10 +8,12 @@ For general bugs, include the steps to reproduce the problem, the expected behav
 
 ## Motion and privacy
 
-- The app opens disconnected. Each connection needs a fresh selection. Enabling motion requires L mode, window focus and a separate action. Arming alone sends no joystick command.
+- The app opens disconnected. Each session begins with an explicit device selection. Enabling motion requires L mode, window focus and a separate action. Arming alone sends no joystick command.
 - Advertised text is untrusted. The app filters control characters and checks the selected address, device name, service, characteristic capabilities and replies. These checks cannot authenticate the peripheral.
 - Only one movement can run at a time. The controller bounds inputs, checks the mode and heartbeat, and expires stale commands. Losing focus disarms. After a movement it attempts two neutral updates while the link is available. Delivery is unacknowledged.
-- The app has no listener, telemetry upload, saved pairing list or automatic reconnection. Optional [local CSVs](docs/CONTROLS.md#local-data) omit Bluetooth names and addresses. The interactive probe and device picker show nearby device IDs locally.
+- After an unexpected link loss, the panel [tries to reconnect](docs/CONTROLS.md#automatic-reconnection) for up to 30 seconds. It prefers the previous address and can use an unambiguous matching name if the address changes. A different device could present the same identifiers. Check the rig before continuing.
+- An expired input or a Bluetooth interruption of less than 2 seconds can leave motion enabled. The panel requires fresh input, a verified link, L mode and window focus. An interrupted movement never resumes automatically. At 2 seconds offline the panel disarms.
+- The app has no listener, telemetry upload or saved pairing list. Optional [local CSVs](docs/CONTROLS.md#local-data) omit Bluetooth names and addresses. The interactive probe and device picker show candidate device IDs locally. The selection and reconnection details stay in memory for the session.
 
 ## Hardware checks
 
@@ -19,9 +21,11 @@ The owner tested the controller on one CRANE 3S running firmware **v1.83** befor
 
 - Bluetooth selection, operating mode and firmware readings worked. Initial angle checks recorded no numerical error range. A later report described a 45–50° tilt reading with the camera facing straight up from level.
 - Nudges and joystick movement worked at multiple speeds. Esc stopped motion. The owner observed no unintended movement or drift.
-- The app made no automatic reconnection attempt. Motion remained disabled after a manual rescan and reconnection.
+- In version 1.0.0 the app made no automatic reconnection attempt. Motion remained disabled after a manual rescan and reconnection.
 
 The owner also tested the changes for version 1.1.0 on a physical CRANE 3S and reported that the revised angle readings, local zero, rotation totals and sampling during motion appeared to work as expected. This was a functional check. No independent measurements of angle accuracy, turn counts or response times are available.
+
+During an early 1.2.0 hardware test, motion stopped with a timeout and the gimbal disappeared from the picker until power cycling. After changes to timeout handling, reconnection, arming and session statistics, the owner reported that the updated app worked as expected when run from source. This was a functional check. Recovery times on hardware were not independently measured.
 
 **Open checks.** Automated tests use simulated Bluetooth devices. The final packaged EXE has not been tested on hardware. Follow the [first hardware check](docs/CONTROLS.md#first-hardware-check) before use. Behavior during an unexpected Bluetooth dropout while moving is unverified. Once disconnected, software cannot send a stop command.
 

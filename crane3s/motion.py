@@ -12,6 +12,10 @@ INPUT_TIMEOUT = 0.20
 MAX_HOLD = 30.0
 
 
+class InputExpired(TimeoutError):
+    """Local motion input is too old to use, independent of BLE health."""
+
+
 @dataclass(frozen=True)
 class AxisSettings:
     maximum: float = 15
@@ -68,6 +72,7 @@ class Nudge:
     milliseconds: int
     requested: float = field(default_factory=monotonic)
     cancelled: Event = field(default_factory=Event)
+    expired: bool = field(default=False, init=False)
 
     def cancel(self):
         self.cancelled.set()
@@ -81,12 +86,14 @@ class Hold:
             raise ValueError("Invalid joystick settings")
         self.settings = settings
         self.cancelled = Event()
+        self.expired = False
         self.requested = self._updated = monotonic()
         self._position = None
         self._lock = Lock()
 
     def _expired(self, now):
-        return now - self._updated >= INPUT_TIMEOUT or now - self.requested >= MAX_HOLD
+        self.expired = now - self._updated >= INPUT_TIMEOUT or now - self.requested >= MAX_HOLD
+        return self.expired
 
     def update(self, x, y):
         with self._lock:
@@ -106,7 +113,7 @@ class Hold:
             if self.cancelled.is_set():
                 return None
             if self._expired(monotonic()):
-                raise TimeoutError("Joystick input expired")
+                raise InputExpired("Joystick input expired")
             if self._position is None:
                 raise ValueError("No joystick input")
             return self._position

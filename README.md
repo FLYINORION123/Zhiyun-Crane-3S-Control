@@ -2,14 +2,18 @@
 
 Pan and tilt a CRANE 3S over local Bluetooth Low Energy (BLE). Drag the on-screen joystick for a smooth move or tap an arrow for a short nudge. The panel shows the operating mode, firmware and estimated pan, tilt and roll angles. Roll is read-only.
 
-Version 1.1.0 corrects the [angle readouts](docs/CONTROLS.md#angle-readouts) for all three axes. **Angle** shows the current position within ±180°. **Total** includes full turns observed during movement. Click **Zero angles** to start both rows at zero without moving the gimbal. After three complete right turns, pan reads 0° and **Total** reads +1080°. **Clear zero** restores the original reference.
+**Version 1.2.0** adds automatic Bluetooth recovery and a live device picker. The picker opens immediately, filters for CRANE 3S candidates and rescans every two seconds. The [Connection section](docs/CONTROLS.md#connection-statistics) above the angles shows Bluetooth disconnects, uptime and input expiry events, with separate downtime averages.
+
+If Bluetooth drops, the panel [tries to reconnect for 30 seconds](docs/CONTROLS.md#automatic-reconnection). A recovery in under 2 seconds can keep motion enabled. At 2 seconds the panel disarms and opens a progress window. Interrupted moves always require fresh input. A successful reconnect keeps your zero and turn totals. For accuracy, return the gimbal home and click **Zero angles** before continuing.
+
+The [angle readouts](docs/CONTROLS.md#angle-readouts) show the current position within ±180° and the **Total** including full turns. After three complete right turns from zero, pan reads 0° and **Total** reads +1080°. **Clear zero** restores the original reference.
 
 ## Get started on Windows 11 x64
 
-Download [Crane3SControl-1.1.0.exe](https://github.com/FLYINORION123/Zhiyun-Crane-3S-Control/releases/download/v1.1.0/Crane3SControl-1.1.0.exe). The standalone app needs no installer or Python setup. Before opening it, run this PowerShell command in the download folder and compare the result with the SHA-256 in the [v1.1.0 release notes](https://github.com/FLYINORION123/Zhiyun-Crane-3S-Control/releases/tag/v1.1.0).
+Download [Crane3SControl-1.2.0.exe](https://github.com/FLYINORION123/Zhiyun-Crane-3S-Control/releases/download/v1.2.0/Crane3SControl-1.2.0.exe). The standalone app needs no installer or Python setup. Before opening it, run this PowerShell command in the download folder and compare the result with the SHA-256 in the [v1.2.0 release notes](https://github.com/FLYINORION123/Zhiyun-Crane-3S-Control/releases/tag/v1.2.0).
 
 ```powershell
-Get-FileHash .\Crane3SControl-1.1.0.exe -Algorithm SHA256
+Get-FileHash .\Crane3SControl-1.2.0.exe -Algorithm SHA256
 ```
 
 If the hash differs or Windows flags the file, stop and [report the problem](SECURITY.md#reporting-a-problem). Leave quarantined files in quarantine even if the hash matches.

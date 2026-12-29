@@ -3,12 +3,12 @@ QWidget {
     font: 10pt "Segoe UI";
 }
 QWidget#panel, QDialog { background: #0b141e; }
-QFrame#card, QFrame#readings {
+QFrame#card, QFrame#connection, QFrame#readings {
     background: #131f2c;
     border: 1px solid #263949;
     border-radius: 13px;
 }
-QFrame#readings { background: #101c28; }
+QFrame#connection, QFrame#readings { background: #101c28; }
 QFrame#divider { background: #2b4052; }
 QLabel#title { font-size: 22px; font-weight: 700; color: white; }
 QLabel#heading { font-size: 17px; font-weight: 600; color: #f0f6fa; }
@@ -18,12 +18,24 @@ QLabel#caption, QLabel#note {
     font-weight: 600;
     color: #9eb5c7;
 }
+QLabel#warning {
+    font-size: 13px;
+    font-weight: 600;
+    color: #ffda8a;
+    background: #382e1c;
+    border: 1px solid #806530;
+    border-radius: 7px;
+    padding: 3px 12px;
+}
 QLabel#value, QLabel#command {
     font: 600 19px "Consolas";
     color: #e8f1f6;
 }
 QLabel#command { color: #56dfc8; }
 QLabel#total { font: 14px "Consolas"; color: #aec5d7; }
+QLabel#stat { font: 600 14px "Consolas"; color: #e8f1f6; }
+QProgressBar { background: #263949; border: none; border-radius: 4px; }
+QProgressBar::chunk { background: #59dfc6; border-radius: 4px; }
 QLabel#badge {
     color: #63ddca;
     font-weight: 600;

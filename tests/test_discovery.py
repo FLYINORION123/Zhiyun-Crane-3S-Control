@@ -25,7 +25,7 @@ def test_probe_empty_and_cancel(ble, answers, capsys):
     ble.nearby.clear()
     answers("1", "q")
     assert main(["--probe"]) == 0
-    assert "No BLE devices" in capsys.readouterr().out
+    assert "No CRANE 3S" in capsys.readouterr().out
     assert not ble.clients and not ble.writes
 
 
@@ -81,10 +81,83 @@ def test_names_are_untrusted_hints(ble):
     ble.nearby.append(other)
     ble.advertised = "Test\x1b[2J\n\u202eFake"
     ble.hints = []
+    assert ble.choice.label.isprintable() and not ble.choice.model_hint
     items = asyncio.run(scan())
-    assert "Unnamed" in items[0].label and items[0].service_hint
-    assert items[1].label.isprintable() and not items[1].model_hint
+    assert len(items) == 1 and "Unnamed" in items[0].label and items[0].service_hint
     assert ble.address not in repr(items) and not ble.clients
+
+
+@pytest.mark.parametrize(
+    "name,service,listed",
+    [
+        ("CRANE 3-S_TEST", False, True),
+        ("crane3s", False, True),
+        ("CRANE 3S", True, True),
+        (None, True, True),
+        (None, False, False),
+        ("Headphones", False, False),
+        ("CRANE 2S", True, False),
+        ("Other CRANE 3S", True, False),
+    ],
+)
+def test_filter_matches_possible_connected_names(ble, name, service, listed):
+    ble.name = ble.advertised = name
+    ble.hints = [discovery.SERVICE.upper()] if service else []
+    assert bool(asyncio.run(scan())) is listed
+    assert not ble.clients
+
+
+@pytest.mark.parametrize("name_changed", [False, True])
+def test_reconnect_recognizes_address_without_advertised_name(ble, monkeypatch, name_changed):
+    previous_name = ble.name
+    target = discovery.ReconnectTarget("AA:BB:CC:00:00:01", previous_name, False, ble)
+    ble.address = target.address.lower()
+    ble.advertised = ble.name = None
+    ble.hints = []
+
+    async def connected_name(*args, **kwargs):
+        return b"CRANE 3-S_OTHER" if name_changed else previous_name.encode()
+
+    monkeypatch.setattr(ble, "read_gatt_char", connected_name)
+
+    async def scenario():
+        assert not await scan()  # No initial discovery hints.
+        choice = await target.find()
+        assert choice.device is ble
+        async with connect(choice) as crane:
+            assert crane.name == previous_name
+
+    if name_changed:
+        with pytest.raises(LinkError, match="name changed"):
+            asyncio.run(scenario())
+        assert not ble.writes
+    else:
+        asyncio.run(scenario())
+        assert ble.writes and not ble.joystick
+    assert not ble.is_connected
+
+
+def test_duplicate_names_during_recovery_require_address_even_on_later_scans(ble):
+    target = discovery.ReconnectTarget("previous", ble.name, True, ble)
+    second = type(ble)()
+    second.address = "synthetic-b"
+    ble.nearby.append(second)
+    assert asyncio.run(target.find()) is None
+    ble.nearby.remove(second)
+    assert asyncio.run(target.find()) is None
+    ble.address = target.address
+    assert asyncio.run(target.find()).device is ble
+    assert not ble.clients
+
+
+def test_quick_recovery_scan_does_not_match_a_name_at_a_different_address(ble):
+    target = discovery.ReconnectTarget(ble.address, ble.name, True, ble)
+    second = type(ble)()
+    second.address = "synthetic-b"
+    ble.nearby = [second]
+    assert asyncio.run(target.find(quick=True)) is None
+    assert asyncio.run(target.find()).device is second
+    assert not ble.clients
 
 
 @pytest.mark.parametrize("kind", ["old", "address"])
@@ -111,7 +184,7 @@ def test_gatt_and_model_required_before_any_protocol_write(ble, missing, answers
     elif missing == "properties":
         ble.properties[NOTIFY] = ["read", "indicate"]
     elif missing == "model":
-        ble.advertised = ble.name = "Other device"
+        ble.name = "Other device"
     else:
         del ble.properties[missing]
     answers("1")

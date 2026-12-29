@@ -6,56 +6,20 @@ import os
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 
+import bleak
 import pytest
-from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QFontDatabase, QKeyEvent
+from bleak.exc import BleakError
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPlainTextEdit, QWidget
 
 from crane3s import __version__
 from crane3s.motion import INPUT_TIMEOUT
-from crane3s.panel import Panel
 from crane3s.protocol import Register, commanded
-
-
-def until(condition, timeout=4):
-    end = monotonic() + timeout
-    while not condition():
-        QApplication.processEvents()
-        assert monotonic() < end, "Crane window did not reach the expected state"
-        sleep(0.005)
-
-
-@pytest.fixture
-def panel(ble, tmp_path):
-    app = QApplication.instance() or QApplication([])
-    if os.name == "nt" and "Segoe UI Symbol" not in QFontDatabase.families():
-        for face in ("segoeui", "seguisb", "segoeuib", "consola", "consolab", "seguisym"):
-            QFontDatabase.addApplicationFont(
-                str(Path(os.environ["WINDIR"]) / "Fonts" / (face + ".ttf"))
-            )
-    app.setStyle("Fusion")
-    window = Panel(output=tmp_path)
-    window.show()
-    app.processEvents()
-    try:
-        yield window
-    finally:
-        window.close()
-        if QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
-            QTest.mouseRelease(window.stick, Qt.MouseButton.LeftButton)
-        until(lambda: window.worker is None)
-        app.processEvents()
-        assert not ble.is_connected
-
-
-def choose_device(panel, index=0):
-    panel.link.click()
-    until(lambda: panel.picker is not None)
-    assert not panel.picker.choose.isEnabled()
-    panel.picker.list.setCurrentRow(index)
-    panel.picker.choose.click()
+from tests.qt_panel import choose_device, until
 
 
 def test_version_and_licenses_without_bluetooth(panel, ble):
@@ -75,21 +39,153 @@ def test_version_and_licenses_without_bluetooth(panel, ble):
     assert not ble.scans and not panel.enable.isEnabled()
 
 
-def test_empty_picker_rescan_and_cancel(panel, ble):
+def test_empty_picker_rescan_and_cancel(panel, ble, monkeypatch):
+    monkeypatch.setattr("crane3s.discovery.LIVE_SCAN_SECONDS", 0.1)
     ble.nearby.clear()
     panel.link.click()
-    until(lambda: panel.picker is not None)
+    picker = panel.picker
+    assert picker.isVisible() and picker.empty.isVisible()
+    until(lambda: ble.scans >= 2)
     assert not panel.picker.list.count() and not panel.picker.choose.isEnabled()
     ble.nearby.append(ble)
-    panel.picker.rescan.click()
-    until(lambda: panel.picker is not None)
-    assert panel.picker.list.count() == 1
+    until(lambda: panel.picker.list.count() == 1)
+    assert panel.picker is picker and not picker.empty.isVisible()
     assert not panel.picker.choose.isEnabled() and not ble.clients
     panel.picker.list.setCurrentRow(0)
     panel.picker.cancel.click()
     until(lambda: panel.worker is None)
-    assert ble.scans == 2 and not ble.clients and not ble.writes
+    assert ble.scans >= 3 and not ble.scanning and not ble.clients and not ble.writes
     assert not panel.enable.isEnabled()
+
+
+def test_picker_streams_compatible_rows_before_first_scan_ends(panel, ble):
+    other = type(ble)()
+    other.name = other.advertised = "Headphones"
+    other.address = "other"
+    ble.nearby = [other]
+    panel.link.click()
+    picker = panel.picker
+    until(lambda: ble.scanning and ble.scans == 1)
+    assert not picker.list.count()
+    ble.nearby.append(ble)
+    ble.detect(ble, SimpleNamespace(local_name=ble.name, service_uuids=[]))
+    until(lambda: picker.list.count() == 1)
+    assert ble.name in picker.list.item(0).text() and not picker.choose.isEnabled()
+    picker.list.setCurrentRow(0)
+    ble.detect(ble, SimpleNamespace(local_name=ble.name, service_uuids=ble.hints))
+    until(lambda: "BLE service" in picker.list.item(0).text())
+    assert picker.list.count() == 1 and picker.choose.isEnabled()
+    assert ble.scans == 1 and not ble.clients
+    picker.choose.click()
+    until(panel.enable.isEnabled)
+    assert panel.picker is None and not ble.scanning and ble.clients == [ble]
+
+
+def test_picker_keeps_identity_when_rows_expire_and_never_substitutes(panel, ble, monkeypatch):
+    monkeypatch.setattr("crane3s.discovery.LIVE_SCAN_SECONDS", 0.1)
+    second = type(ble)()
+    second.address = "synthetic-b"
+    ble.nearby.append(second)
+    panel.link.click()
+    picker = panel.picker
+    until(lambda: picker.list.count() == 2)
+    picker.list.setCurrentRow(1)
+    ble.nearby = [second]
+    until(lambda: picker.list.count() == 1)
+    assert picker.choose.isEnabled() and picker.list.currentRow() == 0
+    assert second.address in picker.list.currentItem().text()
+    ble.nearby = [ble]
+    until(lambda: picker.list.count() == 1 and ble.address in picker.list.item(0).text())
+    assert not picker.choose.isEnabled() and not picker.list.selectedItems()
+    picker.choose.click()
+    assert panel.picker is picker and not ble.clients
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows BLE endpoint enumeration")
+def test_picker_can_select_a_connected_windows_gimbal_without_an_advertisement(
+    panel, ble, monkeypatch
+):
+    from winrt.system import box_boolean, box_string
+
+    def endpoint(name, address, connected=True):
+        return SimpleNamespace(
+            name=name,
+            properties={
+                "System.Devices.Aep.DeviceAddress": box_string(address),
+                "System.Devices.Aep.IsConnected": box_boolean(connected),
+            },
+        )
+
+    async def connected():
+        return [
+            endpoint(ble.name, "aa-bb-cc-00-00-01"),
+            endpoint("Headphones", "aa-bb-cc-00-00-02"),
+            endpoint(ble.name, "aa-bb-cc-00-00-03", False),
+            endpoint(ble.name, "bad address"),
+            SimpleNamespace(name=ble.name, properties={}),
+        ]
+
+    ble.address = "AA:BB:CC:00:00:01"
+    ble.nearby.clear()
+
+    def client(device, **kwargs):
+        assert isinstance(device, bleak.BLEDevice)
+        assert device.address == ble.address and device.name == ble.name
+        assert not ble.scanning and not ble.nearby
+        ble.clients.append(device)
+        return ble
+
+    monkeypatch.setattr("crane3s.discovery._windows_connections", connected)
+    monkeypatch.setattr(bleak, "BleakClient", client)
+    panel.link.click()
+    picker = panel.picker
+    until(lambda: picker.list.count() == 1)
+    assert "Windows connected" in picker.list.item(0).text()
+    assert not ble.clients and not picker.choose.isEnabled()
+    picker.list.setCurrentRow(0)
+    picker.choose.click()
+    until(panel.enable.isEnabled)
+    assert len(ble.clients) == 1 and not panel.enable.isChecked() and not ble.joystick
+
+
+def test_pending_windows_lookup_cannot_delay_selection(panel, ble, monkeypatch):
+    started, cancelled = Event(), Event()
+
+    async def pending():
+        started.set()
+        try:
+            await asyncio.sleep(20)
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr("crane3s.discovery._windows_connections", pending)
+    panel.link.click()
+    until(lambda: started.is_set() and panel.picker.list.count() == 1)
+    panel.picker.list.setCurrentRow(0)
+    panel.picker.choose.click()
+    until(panel.enable.isEnabled)
+    assert cancelled.is_set() and not ble.scanning and ble.scans == 1
+
+
+def test_picker_retries_scanner_error_in_place(panel, ble, monkeypatch):
+    monkeypatch.setattr("crane3s.discovery.LIVE_SCAN_SECONDS", 0.1)
+    original = ble.discover
+
+    async def fail(**kwargs):
+        raise BleakError("private marker")
+
+    monkeypatch.setattr(ble, "discover", fail)
+    panel.link.click()
+    picker = panel.picker
+    until(lambda: "Bluetooth operation failed" in picker.empty.text())
+    assert "private marker" not in picker.empty.text()
+    assert picker.isVisible() and not picker.choose.isEnabled() and not ble.clients
+    monkeypatch.setattr(ble, "discover", original)
+    until(lambda: picker.list.count() == 1)
+    assert panel.picker is picker and not picker.empty.isVisible()
+    picker.cancel.click()
+    until(lambda: panel.worker is None)
+    assert not ble.scanning
 
 
 def test_duplicate_picker_and_logging_default(panel, ble):
@@ -270,6 +366,36 @@ def test_interrupted_idle_read_sets_the_latest_motion_baseline(panel, ble, monke
     assert float(row["pan_change_deg"]) == 120
 
 
+def test_connection_section_stays_above_angles_at_minimum_width(panel):
+    connection = panel.disconnects.parentWidget()
+    angles = panel.firmware.parentWidget()
+    assert connection.accessibleName() == "Connection"
+    fields = (
+        panel.disconnects,
+        panel.average,
+        panel.uptime,
+        panel.expiry_count,
+        panel.expiry_average,
+    )
+    assert all(field.parentWidget() is connection for field in fields)
+    panel.warning.show()
+    panel.resize(panel.minimumSizeHint())
+    QApplication.processEvents()
+    assert panel.warning.geometry().bottom() < connection.geometry().top()
+    assert connection.geometry().bottom() < angles.geometry().top()
+    assert panel.disconnects.x() == panel.expiry_count.x()
+    assert panel.average.x() == panel.expiry_average.x()
+    assert panel.disconnects.y() < panel.expiry_count.y()
+    positions = [field.x() for field in fields]
+    for field, text in zip(fields, ("123", "29999 ms", "100.00%", "1234", "12634 ms"), strict=True):
+        field.setText(text)
+    QApplication.processEvents()
+    assert [field.x() for field in fields] == positions
+    for field in fields:
+        assert connection.rect().contains(field.geometry())
+        assert field.width() >= field.sizeHint().width()
+
+
 def test_settings_are_grouped_with_the_control_they_affect(panel):
     joystick = panel.stick.parentWidget()
     nudge = panel.arrows["up"].parentWidget()
@@ -282,6 +408,22 @@ def test_settings_are_grouped_with_the_control_they_affect(panel):
     QApplication.processEvents()
     assert panel.stick.geometry().right() < panel.response.geometry().left()
     assert joystick.geometry().right() < nudge.geometry().left()
+
+
+def test_joystick_center_remains_on_a_pixel_as_status_layout_changes(panel):
+    stick = panel.stick
+    for width, height in [(1010, 688), (1011, 689), (987, 725)]:
+        panel.resize(width, height)
+        for visible in (True, False):
+            panel.warning.setVisible(visible)
+            QApplication.processEvents()
+            center = QPointF(stick.width() // 2, stick.height() // 2)
+            stick._place(center)
+            assert stick.position.isNull()
+            stick._place(center + QPointF(250, 0))
+            assert (stick.position.x(), stick.position.y()) == (1, 0)
+            stick._place(center + QPointF(0, -250))
+            assert (stick.position.x(), stick.position.y()) == (0, -1)
 
 
 def test_nudge_uses_its_own_input_and_duration(panel, ble):
@@ -364,21 +506,6 @@ def test_interrupt_active_press(panel, ble, action):
         assert panel.worker is None and not ble.is_connected
 
 
-def test_dropped_link_does_not_reconnect(panel, ble):
-    choose_device(panel)
-    until(panel.enable.isEnabled)
-    panel.zero.click()
-    assert panel.clear_zero.isEnabled()
-    panel.enable.click()
-    ble.is_connected = False
-    until(lambda: panel.worker is None)
-    assert "disconnected" in panel.note.text()
-    assert not panel.enable.isChecked() and not panel.enable.isEnabled()
-    assert panel.zero_reference is None and not panel.zero.isEnabled()
-    assert all(field.text() == "—" for field in panel.values + panel.totals)
-    assert ble.scans == 1 and not ble.joystick
-
-
 def test_read_only_log_folder_cannot_prevent_release(panel, ble):
     panel.record.setChecked(True)
     panel.output = panel.output / "not-a-directory"
@@ -426,8 +553,7 @@ def assert_stopped(panel, ble, *, lost_at=None):
         assert [frame[8] for frame in ble.joystick[-6:]] == [1, 2, 3] * 2
         assert all(commanded(frame) == 0 for frame in ble.joystick[-6:])
     else:
-        assert len(ble.writes) == lost_at
-        assert "disconnected" in panel.note.text()
+        assert len(ble.joystick) == lost_at
 
 
 def test_drag_hold_reverse_release_and_refresh(panel, ble):
@@ -613,24 +739,67 @@ def test_interrupt_active_hold(panel, ble, action):
         assert panel.worker is None and not ble.is_connected
 
 
-@pytest.mark.parametrize("fault", ["frozen_ui", "dropped_link", "lost_mode"])
-def test_hold_fault_disconnects_and_never_resumes(panel, ble, fault):
-    lost_at = None
+def test_briefly_frozen_ui_expires_input_and_keeps_motion_enabled(panel, ble):
     center = grab_stick(panel)
     QTest.mouseMove(panel.stick, center + QPoint(50, -20))
     until(lambda: bool(ble.deflected))
-    if fault == "frozen_ui":
-        # Leave the BLE thread running with no Qt events or hold renewals.
-        sleep(INPUT_TIMEOUT + 0.20)
-        assert all(commanded(frame) == 0 for frame in ble.joystick[-6:])
-    elif fault == "lost_mode":
-        ble.values[Register.MODE] = 0
-        ble.callback(None, ble.heartbeat())
-    else:
-        ble.is_connected = False
-        lost_at = len(ble.writes)
+    # Leave the BLE thread running with no Qt events or hold renewals.
+    sleep(INPUT_TIMEOUT + 0.20)
+    assert all(commanded(frame) == 0 for frame in ble.joystick[-6:])
+    assert_stopped(panel, ble)
+    assert "Input expired" in panel.note.text() and "expired" not in panel.last.text()
+    assert panel.expiry_count.text() == "1"
+    average = panel.expiry_average.text()
+    assert int(average.removesuffix(" ms")) >= 180
+    assert panel.note.geometry().bottom() < panel.stick.parentWidget().geometry().top()
+    assert panel.enable.isChecked() and panel.motion.armed.is_set()
+    assert panel.connected and ble.is_connected and not ble.disconnections
+    assert ble.scans == 1 and not panel.warning.isVisible()
+    count = len(ble.joystick)
+    QTest.mouseRelease(panel.stick, Qt.MouseButton.LeftButton)
+    QTest.qWait(120)
+    assert len(ble.joystick) == count
+    panel.arrows["up"].click()
+    assert "expired" not in panel.note.text()
+    until(lambda: panel.request is None)
+    assert len(ble.joystick) > count and panel.disconnects.text() == "0"
+    assert panel.expiry_count.text() == "1" and panel.expiry_average.text() == average
+
+
+def test_hold_limit_requires_new_gesture_without_disarming(panel, ble, monkeypatch):
+    monkeypatch.setattr("crane3s.motion.MAX_HOLD", 0.35)
+    center = grab_stick(panel)
+    hold = panel.request
+    QTest.mouseMove(panel.stick, center + QPoint(65, 0))
+    until(lambda: bool(ble.deflected))
+    assert_stopped(panel, ble)
+    assert hold.expired and hold.cancelled.is_set()
+    assert monotonic() - hold.requested < 1
+    assert "Input expired" in panel.note.text() and panel.enable.isChecked()
+    assert panel.expiry_count.text() == "1"
+    assert int(panel.expiry_average.text().removesuffix(" ms")) < 300
+    assert panel.stick.isEnabled() and panel.motion.armed.is_set()
+    count = len(ble.joystick)
+    QTest.mouseMove(panel.stick, center + QPoint(-65, 0))
+    QTest.qWait(100)
+    QTest.mouseRelease(panel.stick, Qt.MouseButton.LeftButton)
+    assert len(ble.joystick) == count
+    QTest.mousePress(panel.stick, Qt.MouseButton.LeftButton, pos=center + QPoint(65, 0))
+    until(lambda: len(ble.joystick) > count)
+    QTest.mouseRelease(panel.stick, Qt.MouseButton.LeftButton)
+    assert_stopped(panel, ble)
+    assert "expired" not in panel.note.text() and panel.disconnects.text() == "0"
+    assert panel.expiry_count.text() == "1"
+
+
+def test_lost_mode_disconnects_and_never_resumes(panel, ble):
+    center = grab_stick(panel)
+    QTest.mouseMove(panel.stick, center + QPoint(50, -20))
+    until(lambda: bool(ble.deflected))
+    ble.values[Register.MODE] = 0
+    ble.callback(None, ble.heartbeat())
     until(lambda: panel.worker is None)
-    assert_stopped(panel, ble, lost_at=lost_at)
+    assert_stopped(panel, ble)
     assert not panel.enable.isChecked() and not panel.enable.isEnabled()
     assert ble.scans == 1
     count = len(ble.joystick)
@@ -639,6 +808,23 @@ def test_hold_fault_disconnects_and_never_resumes(panel, ble, fault):
     until(panel.enable.isEnabled)
     assert not panel.enable.isChecked() and not panel.stick.isEnabled()
     assert len(ble.joystick) == count
+
+
+def test_dropped_hold_never_resumes_after_reconnection(panel, ble):
+    center = grab_stick(panel)
+    request = panel.request
+    QTest.mouseMove(panel.stick, center + QPoint(50, -20))
+    until(lambda: bool(ble.deflected))
+    ble.is_connected = False
+    lost_at = len(ble.joystick)
+    until(panel.warning.isVisible)
+    assert_stopped(panel, ble, lost_at=lost_at)
+    assert request.cancelled.is_set() and panel.enable.isChecked()
+    assert panel.stick.isEnabled() and panel.enable.isEnabled()
+    assert ble.clients == [ble, ble] and panel.motion.armed.is_set()
+    QTest.mouseRelease(panel.stick, Qt.MouseButton.LeftButton)
+    QTest.qWait(120)
+    assert len(ble.joystick) == lost_at
 
 
 def test_transient_mode_loss_invalidates_arm_before_next_queued_input(panel, ble):
@@ -653,7 +839,7 @@ def test_transient_mode_loss_invalidates_arm_before_next_queued_input(panel, ble
     panel.nudge("up")
     until(lambda: panel.request is None and not panel.enable.isChecked())
     until(panel.enable.isEnabled)
-    assert not ble.joystick and not panel.worker.armed.is_set()
+    assert not ble.joystick and not panel.motion.armed.is_set()
 
 
 def test_faster_presets_preserve_midpoint_and_leave_nudges_alone(panel, ble):

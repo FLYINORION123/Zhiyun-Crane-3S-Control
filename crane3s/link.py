@@ -7,9 +7,10 @@ from itertools import cycle
 from time import monotonic
 
 import bleak
+from bleak.exc import BleakError
 
-from .discovery import Candidate, LinkError, validate
-from .motion import INPUT_TIMEOUT, PERIOD, Hold
+from .discovery import Candidate, LinkError, ReconnectTarget, check_cancelled, validate
+from .motion import INPUT_TIMEOUT, PERIOD, Hold, InputExpired
 from .protocol import (
     Decoder,
     Encoder,
@@ -23,12 +24,25 @@ from .protocol import (
 )
 
 CONNECT_TIMEOUT = 12
+DIRECT_TIMEOUT = 4
 READ_TIMEOUT = 0.8
 WRITE_TIMEOUT = 0.12
 HEARTBEAT_TIMEOUT = 2.0
 AXES = (Register.PAN, Register.TILT, Register.ROLL)
 POLL_MIN_SLACK = 0.005
 POLL_REPLY_TIMEOUT = 4 * PERIOD
+
+
+class LinkLost(LinkError):
+    """An established connection stopped carrying status or control traffic."""
+
+
+class MotionWriteTimeout(TimeoutError):
+    """Identify the stalled operation without exposing Bluetooth backend details."""
+
+    def __init__(self, operation):
+        self.operation = operation
+        super().__init__(f"{operation} stalled")
 
 
 @dataclass(frozen=True)
@@ -82,6 +96,13 @@ class AngleTracker:
         self._positions = {}
         self._counts = {}
 
+    def copy(self):
+        """Continue from the last samples without counting partial, failed handshakes."""
+        result = AngleTracker()
+        result._positions = self._positions.copy()
+        result._counts = self._counts.copy()
+        return result
+
     @property
     def ready(self):
         return len(self._positions) == len(AXES)
@@ -122,28 +143,30 @@ async def _disconnect(client):
     try:
         async with asyncio.timeout(3):
             await client.disconnect()
-    except Exception:
+    except Exception as exc:
+        # A remote disconnect can invalidate GATT handles before Bleak releases them.
+        if isinstance(exc, (BleakError, OSError)) and not client.is_connected:
+            return
         raise LinkError("Disconnect failed. Check the device before reconnecting.") from None
 
 
 @asynccontextmanager
-async def connect(choice: Candidate, *, disarm=None):
-    choice.check_fresh()
-    client = bleak.BleakClient(
-        choice.device, timeout=CONNECT_TIMEOUT, winrt={"use_cached_services": False}
-    )
+async def connect(choice: Candidate | ReconnectTarget, *, disarm=None):
+    check_cancelled()
+    choice.check_for_connection()
+    # Leave time to discover a changed address if the previous one is unreachable.
+    seconds = DIRECT_TIMEOUT if isinstance(choice, ReconnectTarget) else CONNECT_TIMEOUT
+    client = bleak.BleakClient(choice.device, timeout=seconds, winrt={"use_cached_services": False})
     try:
         try:
-            async with asyncio.timeout(CONNECT_TIMEOUT):
+            async with asyncio.timeout(seconds):
                 await client.connect()
-                write, notify = await validate(client, choice)
-                crane = Crane(client, write, disarm)
+                check_cancelled()
+                write, notify, name = await validate(client, choice)
+                crane = Crane(client, write, disarm, name)
                 await client.start_notify(notify, crane.notification)
-                firmware = await crane._read(Register.FIRMWARE)
-                crane.firmware = f"{firmware // 100}.{firmware % 100:02d}"
-                async with asyncio.timeout(HEARTBEAT_TIMEOUT):
-                    await crane.ready.wait()
-                crane.check_link()
+                check_cancelled()
+                await crane.confirm_link()
         except TimeoutError:
             raise LinkError("Connection or heartbeat timed out. Check power and rescan.") from None
         yield crane
@@ -156,8 +179,9 @@ def _never():
 
 
 class Crane:
-    def __init__(self, client, write, disarm):
+    def __init__(self, client, write, disarm, name):
         self.client, self.write = client, write
+        self.name = name
         self.disarm = disarm
         self.encoder, self.decoder = Encoder(), Decoder()
         self.angles = AngleTracker()
@@ -189,16 +213,32 @@ class Crane:
 
     def check_link(self):
         if not self.client.is_connected:
-            raise LinkError("Gimbal disconnected. Check it before reconnecting.")
+            raise LinkLost("Gimbal disconnected. Check it before reconnecting.")
         if monotonic() - self.heartbeat > HEARTBEAT_TIMEOUT:
-            raise LinkError("Lost the gimbal heartbeat. Check the device and reconnect.")
+            raise LinkLost("Lost the gimbal heartbeat. Check the device and reconnect.")
+
+    async def confirm_link(self):
+        firmware = await self._read(Register.FIRMWARE)
+        self.firmware = f"{firmware // 100}.{firmware % 100:02d}"
+        async with asyncio.timeout(HEARTBEAT_TIMEOUT):
+            await self.ready.wait()
+        self.check_link()
+
+    async def recheck(self, target):
+        """Verify a possibly live link after an in-motion write stalled."""
+        self.write, _, _ = await validate(self.client, target)
+        check_cancelled()
+        self.ready.clear()
+        await self.confirm_link()
+        return await self.status()
 
     async def _write(self, frame):
         await self.client.write_gatt_char(self.write, frame, response=False)
 
     def _begin_read(self, register, *, expires=None):
+        check_cancelled()
         if not self.client.is_connected:
-            raise LinkError("Gimbal disconnected. Please rescan.")
+            raise LinkLost("Gimbal disconnected. Please rescan.")
         frame = self.encoder.read(register)
         reply = asyncio.get_running_loop().create_future()
         header = bytes((0x18, 0x12, frame[6], 0x10, register, 0))
@@ -212,7 +252,7 @@ class Crane:
                 await self._write(frame)
                 return await reply
         except TimeoutError:
-            raise LinkError(f"Missing {register.name.lower()} reply. Check the gimbal.") from None
+            raise LinkLost(f"Missing {register.name.lower()} reply. Check the gimbal.") from None
         finally:
             self.pending = None
 
@@ -228,8 +268,11 @@ class Crane:
         self.check_link()
         frame, _ = self._begin_read(next(self._poll_axes), expires=now + POLL_REPLY_TIMEOUT)
         # Use the remaining budget, not a second full period, before attempting neutral.
-        async with asyncio.timeout(wake - monotonic()):
-            await self._write(frame)
+        try:
+            async with asyncio.timeout(wake - monotonic()):
+                await self._write(frame)
+        except TimeoutError:
+            raise MotionWriteTimeout("Angle query") from None
 
     @asynccontextmanager
     async def _exclusive(self):
@@ -276,7 +319,7 @@ class Crane:
                 return False
             self.check_link()
             if monotonic() - requested >= INPUT_TIMEOUT:
-                raise TimeoutError("Motion request expired")
+                raise InputExpired("Motion request expired")
             losses = self.losses
             mode = await self._read(Register.MODE)
             if released():
@@ -284,7 +327,7 @@ class Crane:
             if mode != 1 or self.mode != 1 or self.losses != losses:
                 raise ValueError("Select L mode on the gimbal before moving")
             if monotonic() - requested >= INPUT_TIMEOUT:
-                raise TimeoutError("Motion request expired")
+                raise InputExpired("Motion request expired")
 
             started = monotonic()
             deadline = started + duration if duration is not None else None
@@ -324,7 +367,7 @@ class Crane:
                         except TimeoutError:
                             if released():
                                 return False
-                            raise TimeoutError("Joystick write stalled") from None
+                            raise MotionWriteTimeout("Joystick write") from None
                     if hold is not None and report:
                         report(tick, position, commanded(frames[2]), commanded(frames[0]))
                     tick += 1
@@ -353,7 +396,7 @@ class Crane:
         for _ in range(2):
             for frame in self.encoder.joystick():
                 if not self.client.is_connected:
-                    raise LinkError("Gimbal disconnected. Neutral could not be delivered.")
+                    raise LinkLost("Gimbal disconnected. Neutral could not be delivered.")
                 try:
                     async with asyncio.timeout(WRITE_TIMEOUT):
                         await self._write(frame)
@@ -361,4 +404,4 @@ class Crane:
                     # Still try every other axis. Never retry deflected frames.
                     failed = True
         if failed:
-            raise LinkError("Neutral command failed. Check the gimbal immediately.")
+            raise LinkLost("Neutral command failed. Check the gimbal immediately.")

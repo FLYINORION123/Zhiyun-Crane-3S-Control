@@ -16,7 +16,7 @@ async def probe():
         print("Use an interactive terminal or the panel to verify the device ID.", file=sys.stderr)
         return 1
     while True:
-        print("Scanning for nearby BLE devices…", file=terminal)
+        print("Scanning for nearby CRANE 3S gimbals…", file=terminal)
         candidates = await scan()
         if candidates:
             print(
@@ -25,7 +25,7 @@ async def probe():
             for index, item in enumerate(candidates, 1):
                 print(f"{index}. {item.label}", file=terminal)
         else:
-            print("No BLE devices found. Check power, range and Bluetooth.", file=terminal)
+            print("No CRANE 3S found. Check power, range and Bluetooth.", file=terminal)
         while True:
             # Scanning has stopped. Keep stdin on the main thread for Ctrl+C.
             print("Device number, [r]escan or [q]uit: ", end="", file=terminal, flush=True)

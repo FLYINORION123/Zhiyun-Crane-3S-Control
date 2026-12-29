@@ -1,12 +1,60 @@
-"""Optional local traces written only after release, without BLE identifiers or raw packets."""
+"""In-memory session timing and optional local motion traces without device identifiers."""
 
 import csv
 import os
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-from . import __version__
+from . import __version__, motion
 from .motion import Hold
+
+
+@dataclass(frozen=True)
+class BluetoothSession:
+    """The worker publishes one immutable snapshot per change in link availability."""
+
+    started: float
+    disconnects: int = 0
+    downtime: float = 0.0
+    lost_at: float | None = None
+
+    def lost(self, now):
+        return replace(self, disconnects=self.disconnects + 1, lost_at=now)
+
+    def restored(self, now):
+        return replace(self, downtime=self.downtime + (now - self.lost_at), lost_at=None)
+
+    def metrics(self, now):
+        """Count the current outage once, including every retry until full validation."""
+        offline = self.downtime
+        if self.lost_at is not None:
+            offline += now - self.lost_at
+        elapsed = now - self.started
+        average_ms = 1000 * offline / self.disconnects if self.disconnects else 0
+        uptime = 100 * (elapsed - offline) / elapsed if elapsed > 0 else 100
+        return average_ms, uptime
+
+
+@dataclass
+class InputExpiries:
+    """Panel-only statistics for retired inputs. Never used to control motion."""
+
+    events: int = 0
+    downtime: float = 0.0
+
+    def record(self, requested, last_sample, cleared):
+        # Before the first joystick report, a request can expire in preflight
+        # even if the panel has been sending fresh samples.
+        deadline = requested + motion.INPUT_TIMEOUT
+        if last_sample is not None:
+            deadline = min(last_sample + motion.INPUT_TIMEOUT, requested + motion.MAX_HOLD)
+        self.events += 1
+        self.downtime += max(0, cleared - deadline)
+
+    @property
+    def average_ms(self):
+        return 1000 * self.downtime / self.events if self.events else 0
 
 
 def log_directory():

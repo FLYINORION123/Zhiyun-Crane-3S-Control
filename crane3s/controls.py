@@ -1,6 +1,6 @@
 """Local device picker, joystick surface and response controls."""
 
-from math import cos, hypot, log, pi, sin
+from math import ceil, cos, hypot, log, pi, sin
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
@@ -15,6 +15,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QListWidgetItem,
+    QProgressBar,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -39,52 +41,102 @@ def button(text, style=""):
 
 
 class Picker(QDialog):
-    def __init__(self, parent, labels):
+    SEARCHING = (
+        "Looking for a CRANE 3S…\nCheck Bluetooth, power and range. Close other controller apps."
+    )
+
+    def __init__(self, parent):
         super().__init__(parent)
-        self.setWindowTitle("Select a Bluetooth device")
+        self.setWindowTitle("Select a CRANE 3S")
         self.resize(650, 360)
-        self.index = -1
+        self.choice = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 20)
         layout.setSpacing(12)
+        layout.addWidget(label("Choose your CRANE 3S", "title"))
         layout.addWidget(
-            label("Choose your CRANE 3S" if labels else "No BLE devices found", "title")
+            label("Verify the device ID before connecting. Names and services are hints.")
         )
-        layout.addWidget(
-            label(
-                "Verify the device ID locally. Names and services are hints. Select within 30 seconds."
-                if labels
-                else "Check Bluetooth, power and range. Close any competing controller app."
-            )
-        )
+        self.empty = label(self.SEARCHING, "note")
+        self.empty.setWordWrap(True)
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.empty, 1)
         self.list = QListWidget()
-        self.list.setAccessibleName("Nearby Bluetooth devices")
-        self.list.addItems(labels)
-        self.list.setCurrentRow(-1)
+        self.list.setAccessibleName("Nearby CRANE 3S devices")
         self.list.setAlternatingRowColors(True)
-        layout.addWidget(self.list)
+        self.list.hide()
+        layout.addWidget(self.list, 1)
         actions = QHBoxLayout()
         self.cancel = button("Cancel")
-        self.rescan = button("Rescan")
         self.choose = button("Connect selected", "primary")
         self.choose.setEnabled(False)
         self.cancel.clicked.connect(self.reject)
-        self.rescan.clicked.connect(self.accept)
         self.choose.clicked.connect(self.select)
         self.list.itemSelectionChanged.connect(
             lambda: self.choose.setEnabled(bool(self.list.selectedItems()))
         )
-        actions.addWidget(self.cancel)
+        self.progress = label("Scanning automatically…", "settings")
+        actions.addWidget(self.progress)
         actions.addStretch()
-        actions.addWidget(self.rescan)
+        actions.addWidget(self.cancel)
         actions.addWidget(self.choose)
         layout.addLayout(actions)
         self.cancel.setFocus()
 
+    def refresh(self, devices, issue):
+        # Row numbers can change while the dialog is open. Preserve only the
+        # exact identity the user selected, never the row that replaces it.
+        selected = self.list.selectedItems()
+        key = selected[0].data(Qt.ItemDataRole.UserRole) if selected else None
+        with QSignalBlocker(self.list):
+            self.list.clear()
+            for identity, text in devices:
+                item = QListWidgetItem(text, self.list)
+                item.setData(Qt.ItemDataRole.UserRole, identity)
+                if identity == key:
+                    self.list.setCurrentItem(item)
+        self.empty.setText(issue or self.SEARCHING)
+        self.progress.setText("Retrying automatically…" if issue else "Scanning automatically…")
+        self.empty.setVisible(not devices)
+        self.list.setVisible(bool(devices))
+        self.choose.setEnabled(bool(self.list.selectedItems()))
+
     def select(self):
-        if self.list.selectedItems():
-            self.index = self.list.currentRow()
+        selected = self.list.selectedItems()
+        if selected:
+            self.choice = selected[0].data(Qt.ItemDataRole.UserRole)
             self.accept()
+
+
+class ReconnectDialog(QDialog):
+    """Show longer interruptions without stealing focus during a quick recovery."""
+
+    def __init__(self, parent, duration):
+        super().__init__(parent)
+        self.setWindowTitle("Bluetooth connection")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+        layout.addWidget(label("Reconnecting to CRANE 3S…", "heading"))
+        layout.addWidget(label("Motion is disabled. Check that the gimbal has stopped."))
+        self.progress = QProgressBar()
+        self.progress.setMaximum(round(1000 * duration))
+        self.progress.setAccessibleName("Reconnect time remaining")
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(8)
+        layout.addWidget(self.progress)
+        actions = QHBoxLayout()
+        self.remaining = label("", "note")
+        actions.addWidget(self.remaining)
+        actions.addStretch()
+        self.cancel = button("Cancel reconnect")
+        self.cancel.clicked.connect(self.reject)
+        actions.addWidget(self.cancel)
+        layout.addLayout(actions)
+
+    def countdown(self, seconds):
+        self.remaining.setText(f"{ceil(seconds)} s remaining")
+        self.progress.setValue(round(1000 * seconds))
 
 
 class Stick(QWidget):
@@ -105,7 +157,8 @@ class Stick(QWidget):
         self.renew.timeout.connect(self.refresh)
 
     def center(self):
-        return QPointF(self.width() / 2, self.height() / 2)
+        # Keep the crosshairs reachable by integer mouse positions at odd sizes.
+        return QPointF(self.width() // 2, self.height() // 2)
 
     def radius(self):
         return min(self.width(), self.height()) / 2 - 25
@@ -257,8 +310,17 @@ class Response(QWidget):
         layout.addWidget(self.hint, 10, 0, 1, 3)
         self.high.toggled.connect(self._extend)
         self.preset.currentIndexChanged.connect(self._preset)
-        for field in self.findChildren(QDoubleSpinBox):
+        self.defaults = {field: field.value() for field in self.findChildren(QDoubleSpinBox)}
+        for field in self.defaults:
             field.valueChanged.connect(self._custom)
+
+    def reset(self):
+        self.high.setChecked(False)
+        for field, value in self.defaults.items():
+            field.setValue(value)
+        with QSignalBlocker(self.preset):
+            self.preset.setCurrentIndex(self.preset.findData(15))
+        self._hint()
 
     def _custom(self):
         with QSignalBlocker(self.preset):
